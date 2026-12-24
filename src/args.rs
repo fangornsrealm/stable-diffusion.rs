@@ -1,0 +1,79 @@
+//! CLI flags — a compatible subset of stable-diffusion.cpp's (`txt2img`, `--model`, `--prompt`, …).
+use clap::Parser;
+use std::path::PathBuf;
+
+#[derive(Parser, Debug, Clone)]
+pub struct Args {
+    /// GGUF diffusion model (SD1.x/SD2.x UNet, SD-Turbo, SDXL, …)
+    pub model: PathBuf,
+    /// Text-to-image prompt
+    #[arg(long, default_value = "")]
+    pub prompt: String,
+    /// Negative prompt (used for CFG when both are set)
+    #[arg(long, default_value = "")]
+    pub negative_prompt: String,
+    /// Output image path (.png / .jpg)
+    #[arg(short = 'o', long, default_value = "out.png")]
+    pub output: PathBuf,
+    /// Width in pixels (multiple of 8)
+    #[arg(long, default_value_t = 512)]
+    pub w: u32,
+    /// Height in pixels (multiple of 8)
+    #[arg(long, default_value_t = 512)]
+    pub h: u32,
+    /// Sampling steps
+    #[arg(long, default_value_t = 20)]
+    pub steps: u32,
+    /// Classifier-free-guidance scale (0 disables CFG)
+    #[arg(long, default_value_t = 7.0)]
+    pub cfg_scale: f32,
+    /// RNG seed (0 = random)
+    #[arg(long, default_value_t = 0)]
+    pub seed: u64,
+    /// Scheduler: euler, euler_a, heun, dpm2 (DPM++ 2M), dpm_fast, lcm
+    #[arg(long, default_value = "dpm2")]
+    pub schedule: String,
+    /// Clip skip (SDXL)
+    #[arg(long, default_value_t = 1)]
+    pub clip_skip: i32,
+    /// Text encoder (clip_l / t5) for DiT-style models; empty = auto
+    #[arg(long, default_value = "")]
+    pub text_encoder2: String,
+    /// Backend: l0 (Level Zero / Intel Arc) or cpu
+    #[arg(long, default_value = "l0")]
+    pub backend: String,
+    /// Batch size
+    #[arg(long, default_value_t = 1)]
+    pub batch: u32,
+    /// Input image for image-to-image (optional)
+    #[arg(long)]
+    pub init_image: Option<PathBuf>,
+    /// Strength for img2img / init-image denoise amount (1.0 = full denoise)
+    #[arg(long, default_value_t = 1.0)]
+    pub strength: f32,
+    /// Keep sampled latents to <path>.gguf
+    #[arg(long)]
+    pub save_latents: Option<PathBuf>,
+    /// Verbose progress per step
+    #[arg(long, default_value_t = false)]
+    pub verbose: bool,
+}
+
+impl Args {
+    pub fn negative_prompt(&self) -> Option<String> {
+        if self.negative_prompt.is_empty() {
+            None
+        } else {
+            Some(self.negative_prompt.clone())
+        }
+    }
+    pub fn out_path(&self) -> &std::path::Path {
+        &self.output
+    }
+    pub fn tokenizer_path(&self) -> Option<&std::path::Path> {
+        None // BPE vocab lives inside the GGUF; no external file needed
+    }
+    pub fn use_gpu(&self) -> bool {
+        self.backend == "l0"
+    }
+}

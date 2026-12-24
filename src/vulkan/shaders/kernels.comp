@@ -1,0 +1,239 @@
+// One source, many kernels: `#ifdef KERNEL_<NAME>` picks the entry point; tools/gen_vulkan.sh compiles each
+// into its own SPIR-V (`glslc -D KERNEL_<NAME> ...`) and src/vulkan/mod.rs embeds them.
+//
+// Arguments mirror the L0 OpenCL kernels one-for-one (src/l0/ocl/sd.cl): the device addresses arrive in
+// the SSBO `a` (one u64 per buffer argument, in the order the host lists them), the trailing scalars are
+// 8-byte push-constant words pc.u[i]. Every kernel dispatches with local_size_x = 256.
+#version 450
+#extension GL_EXT_scalar_block_layout : require
+
+layout(set = 0, binding = 0, scalar) buffer AddrBlock { u64 a[16]; };
+layout(push_constant) uniform PC { u64 u[16]; } pc;
+#define P(i) addressOf(a[i])
+#define BUF(i) ((float[])P(i))
+
+// ---- shared numerics (port of the L0 `num.cl` / rustingstrata's common.glsl) ----
+// a / b refined toward the IEEE result.
+float fdiv(float a, float b) {
+    float y0 = 1.0 / b;
+    float y = fma(fma(-b, y0, 1.0), y0, y0);
+    float q = a * y;
+    float r = fma(fma(-q, b, a), y, q);
+    return (isinf(a) || isinf(b) || b == 0.0) ? a / b : r;
+}
+// sqrt refined by one Newton step.
+float sqrt_(float x) {
+    float s = sqrt(x);
+    float r = fma(fma(-s, s, x), fdiv(0.5, s), s);
+    return (x > 0.0 && !isinf(x)) ? r : s;
+}
+// expf as CUDA compiles it (the L0 num.cl's expf_).
+float expf_(float x) {
+    float t = clamp(fma(x, -0.000007152f, 0.5), 0.0, 1.0);
+    float y = floor(t * 252.0);
+    if (fma(t, 252.0, -y) < 0.0) y -= 1.0;
+    float r = fma(x, -1442695.0, fma(x, 1442695.0408889634, 126.0 - y));
+    return exp2(r) * floatBitsToUint(intBitsToFloat((int(uint(y + 1.0)) << 23)));
+}
+float sigmoid_(float v) { return 1.0 / (1.0 + expf_(-v)); }
+float silu_(float v) { return v * sigmoid_(v); }
+float gelu_(float v) {
+    float inner = 0.7978845608028654 * (v + 0.044715 * v * v * v);
+    return 0.5 * v * (1.0 + tanh(inner));
+}
+
+// Whole-workgroup reductions through shared memory (the kernels dispatch local_size_x = 256).
+shared float red_[256];
+float block_sum_(float v) {
+    uint tid = gl_LocalInvocationIndex;
+    red_[tid] = v;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) red_[tid] += red_[tid + s];
+        barrier();
+    }
+    return red_[0];
+}
+float block_max_(float v) {
+    uint tid = gl_LocalInvocationIndex;
+    red_[tid] = v;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) red_[tid] = max(red_[tid], red_[tid + s]);
+        barrier();
+    }
+    return red_[0];
+}
+
+// --------------------------------------------------------------------------- kernels
+
+#ifdef KERNEL_GEMM
+// out (m, n) = x (m, k) @ w^T (+ bias[j] when pc.u[3] != 0), w stored (n, k) row-major.
+// A port of the L0 `gemm` kernel: one workgroup per 8-row block, the K-loop through a shared x tile.
+#define GEMM_R 8u
+#define GEMM_C 32u
+layout(local_size_x = 256) in;
+void main() {
+    uint m = uint(pc.u[0]), n = uint(pc.u[1]), k = uint(pc.u[2]);
+    float tk[GEMM_C * 64];
+    uint r0 = gl_WorkGroupID.x * GEMM_R;
+    if (r0 >= m) return;
+    uint tid = gl_LocalInvocationIndex;
+    uint jj = tid / GEMM_R;   // column within the tile
+    uint rr = tid % GEMM_R;   // row within the block
+    const float[] x = BUF(0);
+    const float[] w = BUF(1);
+    const float[] bias = BUF(2);
+    float[] out = BUF(3);
+    for (uint j0 = 0u; j0 < n; j0 += GEMM_C) {
+        float acc = 0.0;
+        uint j = j0 + jj;
+        uint r = r0 + rr;
+        if (j < n) {
+            for (uint k0 = 0u; k0 < k; k0 += 64u) {
+                uint kn = min(64u, k - k0);
+                barrier();
+                for (uint i = tid; i < GEMM_R * kn; i += 256u) {
+                    uint i_r = i / kn, i_c = i % kn;
+                    tk[i] = (r0 + i_r < m) ? x[(r0 + i_r) * k + k0 + i_c] : 0.0;
+                }
+                barrier();
+                for (uint c = 0u; c < kn; c++) acc += tk[rr * kn + c] * w[j * k + k0 + c];
+            }
+        }
+        if (j < n && r < m) out[r * n + j] = acc + (pc.u[3] != 0 ? bias[j] : 0.0);
+    }
+}
+#endif
+
+#ifdef KERNEL_GELU
+layout(local_size_x = 256) in;
+void main() {
+    uint n = uint(pc.u[0]);
+    const float[] x = BUF(0);
+    float[] y = BUF(1);
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= n) return;
+    y[i] = gelu_(x[i]);
+}
+#endif
+
+#ifdef KERNEL_SILU
+layout(local_size_x = 256) in;
+void main() {
+    uint n = uint(pc.u[0]);
+    const float[] x = BUF(0);
+    float[] y = BUF(1);
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= n) return;
+    y[i] = x[i] * (1.0 / (1.0 + exp(-x[i])));  // the CpuEngine's exact silu form
+}
+#endif
+
+#ifdef KERNEL_SILU_MUL
+layout(local_size_x = 256) in;
+void main() {
+    uint n = uint(pc.u[0]);
+    const float[] g = BUF(0);
+    const float[] u = BUF(1);
+    float[] out = BUF(2);
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= n) return;
+    float av = g[i];
+    out[i] = av / (1.0 + exp(-av)) * u[i];
+}
+#endif
+
+#ifdef KERNEL_NORM_ROWS
+// out[r] = x[r] / sqrt(mean(x[r]^2) + eps), row-wise (the L0 `norm_rows` kernel).
+layout(local_size_x = 256) in;
+void main() {
+    uint rows = uint(pc.u[0]), cols = uint(pc.u[1]);
+    float eps = uintBitsToFloat(uint(pc.u[2]));
+    uint r = gl_WorkGroupID.x;
+    if (r >= rows) return;
+    uint tid = gl_LocalInvocationIndex;
+    float s = 0.0;
+    for (uint i = tid; i < cols; i += 256u) { float v = BUF(0)[r * cols + i]; s += v * v; }
+    float sc = 1.0 / sqrt(block_sum_(s) / float(cols) + eps);
+    for (uint i = tid; i < cols; i += 256u) BUF(1)[r * cols + i] = BUF(0)[r * cols + i] * sc;
+}
+#endif
+
+#ifdef KERNEL_LINCOMB
+// out = a * x + b * z (elementwise)
+layout(local_size_x = 256) in;
+void main() {
+    uint n = uint(pc.u[0]);
+    float a = uintBitsToFloat(uint(pc.u[1]));
+    float b = uintBitsToFloat(uint(pc.u[2]));
+    const float[] x = BUF(0);
+    const float[] z = BUF(1);
+    float[] out = BUF(2);
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= n) return;
+    out[i] = a * x[i] + b * z[i];
+}
+#endif
+
+#ifdef KERNEL_ADD
+// out = x + y (elementwise; x is written in place)
+layout(local_size_x = 256) in;
+void main() {
+    uint n = uint(pc.u[0]);
+    float[] x = BUF(0);
+    const float[] y = BUF(1);
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= n) return;
+    x[i] += y[i];
+}
+#endif
+
+#ifdef KERNEL_ATTN
+// QK^T -> softmax -> V, non-causal, GQA mapping h -> h * nh_k / nh_q. A port of the L0 `attn` kernel:
+// one workgroup per query position, the query heads looped, scores computed three times (max, exp-sum,
+// weighted V) exactly as the OpenCL version does.
+layout(local_size_x = 256) in;
+void main() {
+    uint nh_q = uint(pc.u[0]), nh_k = uint(pc.u[1]);
+    uint nq = uint(pc.u[2]), nk = uint(pc.u[3]), hd = uint(pc.u[4]);
+    float scale = uintBitsToFloat(uint(pc.u[5]));
+    const float[] q = BUF(0);
+    const float[] k = BUF(1);
+    const float[] v = BUF(2);
+    float[] out = BUF(3);
+    uint t = gl_WorkGroupID.x;              // query position
+    if (t >= nq) return;
+    uint tid = gl_LocalInvocationIndex;
+    for (uint h = 0u; h < nh_q; h++) {
+        uint kvh = h * nh_k / nh_q;
+        float m = -1.0 / 0.0;
+        for (uint p = tid; p < nk; p += 256u) {
+            float s = 0.0;
+            for (uint d = 0u; d < hd; d++)
+                s += q[(h * nq + t) * hd + d] * k[(kvh * nk + p) * hd + d];
+            m = max(m, s * scale);
+        }
+        m = block_max_(m);
+        float l = 0.0;
+        for (uint p = tid; p < nk; p += 256u) {
+            float s = 0.0;
+            for (uint d = 0u; d < hd; d++)
+                s += q[(h * nq + t) * hd + d] * k[(kvh * nk + p) * hd + d];
+            l += expf_(s * scale - m);
+        }
+        l = block_sum_(l);
+        float rl = 1.0 / l;
+        for (uint d = tid; d < hd; d += 256u) {
+            float acc = 0.0;
+            for (uint p = 0u; p < nk; p++) {
+                float s = 0.0;
+                for (uint dd = 0u; dd < hd; dd++)
+                    s += q[(h * nq + t) * hd + dd] * k[(kvh * nk + p) * hd + dd];
+                acc += expf_(s * scale - m) * rl * v[(kvh * nk + p) * hd + d];
+            }
+            out[(h * nq + t) * hd + d] = acc;
+        }
+    }
+}
+#endif

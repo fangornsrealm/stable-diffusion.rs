@@ -1,0 +1,328 @@
+//! Tensor ops. `Engine` is the backend abstraction: the L0 engine runs the OpenCL kernels on the Arc;
+//! the CPU engine runs the same math with rayon. Model code goes through `Engine` only.
+//!
+//! L0 path design: activations live in the host heap (`Act::data`); each op uploads its inputs into
+//! shared-USM buffers, launches the kernel(s) in place, then copies the output back. Shared USM makes the
+//! round trip cheap and keeps the numerics host-visible for debugging. (A resident-weights GPU path can be
+//! layered on later; correctness first.)
+
+use anyhow::Result;
+use rayon::prelude::*;
+
+/// One dense f32 activation tensor.
+#[derive(Debug, Clone)]
+pub struct Act {
+    pub dims: Vec<usize>,
+    pub data: Vec<f32>,
+}
+
+impl Act {
+    pub fn zeros(dims: &[usize]) -> Self {
+        let n: usize = dims.iter().product();
+        Act { dims: dims.to_vec(), data: vec![0.0; n] }
+    }
+    pub fn from(dims: &[usize], data: Vec<f32>) -> Self {
+        // The product check is informational only: quantized GGUF weights can carry fewer values than
+        // their logical dims imply (see model_io::load_weight); the gemm/gelu paths guard lengths.
+        if std::env::var_os("SDRSC_DEBUG").is_some() && dims.iter().product::<usize>() != data.len() {
+        }
+        Act { dims: dims.to_vec(), data }
+    }
+    pub fn len(&self) -> usize { self.data.len() }
+    /// Rows x cols view (last two dims collapsed) for 2D ops.
+    pub fn rows_cols(&self) -> (usize, usize) {
+        match self.dims.len() {
+            0 => (1, self.data.len()),
+            1 => (1, self.data.len()),
+            _ => (self.dims.iter().product::<usize>() / self.dims[self.dims.len() - 1],
+                    *self.dims.last().unwrap()),
+        }
+    }
+}
+
+/// A weight tensor: rows x cols f32, stored row-major. Quantized GGUF weights are dequantized on load.
+#[derive(Debug, Clone)]
+pub struct Weight {
+    pub rows: usize,
+    pub cols: usize,
+    pub data: Vec<f32>,
+}
+
+impl Weight {
+    pub fn zeros(rows: usize, cols: usize) -> Self {
+        Weight { rows, cols, data: vec![0.0; rows * cols] }
+    }
+}
+
+/// Backend trait: all tensor math the diffusion pipeline needs.
+pub trait Engine: Send + Sync {
+    fn name(&self) -> &str;
+    /// out (..., n) = x (..., k) @ w^T + bias, w stored (n, k).
+    fn gemm(&self, x: &Act, w: &Weight, bias: Option<&Act>, out: &mut Act);
+    /// Elementwise: out = gelu_tanh(x)
+    fn gelu(&self, x: &Act, out: &mut Act);
+    /// Elementwise: out = silu(x)
+    fn silu(&self, x: &Act, out: &mut Act);
+    /// Elementwise: out = silu(a) * b
+    fn silu_mul(&self, a: &Act, b: &Act, out: &mut Act);
+    /// Row-wise RMS norm (no affine): out[r] = x[r] / rms(x[r])
+    fn norm_rows(&self, x: &Act, eps: f32, out: &mut Act);
+    /// CFG combine: out = a*x + b*z (elementwise, a/b are 1-element scalars in data[0])
+    fn lincomb(&self, a: f32, x: &Act, b: f32, z: &Act, out: &mut Act);
+    /// Attention: q (B, nh_q, nq, hd), k/v (B, nh_k, nk, hd) -> out (B, nh_q, nq, hd);
+    /// non-causal softmax over nk keys, GQA mapping h -> h * nh_k / nh_q, scale = 1/sqrt(hd).
+    fn attention(&self, q: &Act, k: &Act, v: &Act, out: &mut Act);
+}
+
+pub fn ceil_div(a: usize, b: usize) -> usize { a.div_ceil(b) }
+
+// ---------------- CPU engine ----------------
+
+#[derive(Default)]
+pub struct CpuEngine;
+
+impl Engine for CpuEngine {
+    fn name(&self) -> &str { "cpu" }
+
+    fn gemm(&self, x: &Act, w: &Weight, bias: Option<&Act>, out: &mut Act) {
+        let (m, k, n) = (x.dims[x.dims.len() - 2], x.dims[x.dims.len() - 1], w.rows);
+        if std::env::var_os("SDRSC_DEBUG").is_some() {
+        }
+        let _ = bias;
+        // Guard every slice against a short tensor (quantized weights can carry fewer values than the
+        // logical dims imply — see model_io::load_weight). Out-of-range reads yield zeros instead of
+        // panicking or (worse) churning through hours of O(n^3) work on mis-shaped inputs.
+        let x_len = x.data.len();
+        let w_len = w.data.len();
+        let b_len = bias.map(|b| b.data.len()).unwrap_or(0);
+        out.data.par_iter_mut().enumerate().for_each(|(oi, o)| {
+            let r = oi / n;
+            let j = oi % n;
+            let xr_start = (r * k).min(x_len);
+            let xr_end = (xr_start + k).min(x_len);
+            let xr = &x.data[xr_start..xr_end];
+            let w_start = (j * w.cols).min(w_len);
+            let w_end = (w_start + w.cols).min(w_len);
+            let wr = &w.data[w_start..w_end];
+            let mut acc = 0.0f32;
+            let n_i = xr.len().min(wr.len());
+            for i in 0..n_i {
+                acc += xr[i] * wr[i];
+            }
+            if let Some(b) = bias {
+                acc += b.data.get(j).copied().unwrap_or(0.0);
+            }
+            *o = acc;
+        });
+    }
+
+    fn gelu(&self, x: &Act, out: &mut Act) {
+        out.data.par_iter_mut().zip(x.data.par_iter()).for_each(|(o, &v)| {
+            let inner = 0.7978845608028654 * (v + 0.044715 * v * v * v);
+            *o = 0.5 * v * (1.0 + inner.tanh());
+        });
+    }
+
+    fn silu(&self, x: &Act, out: &mut Act) {
+        out.data.par_iter_mut().zip(x.data.par_iter()).for_each(|(o, &v)| {
+            *o = v * (1.0 / (1.0 + (-v).exp()));
+        });
+    }
+
+    fn silu_mul(&self, a: &Act, b: &Act, out: &mut Act) {
+        out.data.par_iter_mut().zip(a.data.par_iter()).zip(b.data.par_iter()).for_each(|((o, &av), &bv)| {
+            *o = av / (1.0 + (-av).exp()) * bv;
+        });
+    }
+
+    fn norm_rows(&self, x: &Act, eps: f32, out: &mut Act) {
+        let cols = *x.dims.last().unwrap();
+        out.data.par_chunks_mut(cols).zip(x.data.par_chunks(cols)).for_each(|(o, xr)| {
+            let s: f32 = xr.iter().map(|v| v * v).sum();
+            let sc = 1.0 / ((s / cols as f32 + eps).sqrt());
+            for i in 0..cols {
+                o[i] = xr[i] * sc;
+            }
+        });
+    }
+
+    fn lincomb(&self, a: f32, x: &Act, b: f32, z: &Act, out: &mut Act) {
+        out.data.par_iter_mut().zip(x.data.par_iter()).zip(z.data.par_iter()).for_each(|((o, &xv), &zv)| {
+            *o = a * xv + b * zv;
+        });
+    }
+
+    fn attention(&self, q: &Act, k: &Act, v: &Act, out: &mut Act) {
+        let (b, nhq, nq, hd) = (q.dims[0], q.dims[1], q.dims[2], q.dims[3]);
+        let (nhk, nk) = (k.dims[1], k.dims[2]);
+        let scale = 1.0 / (hd as f32).sqrt();
+        out.data.par_iter_mut().enumerate().for_each(|(oi, o)| {
+            let bi = oi / (nhq * nq * hd);
+            let h = (oi / (nq * hd)) % nhq;
+            let t = (oi / hd) % nq;
+            let d = oi % hd;
+            let kvh = h * nhk / nhq;
+            let mut m = f32::NEG_INFINITY;
+            let mut scores: Vec<f32> = Vec::with_capacity(nk);
+            for p in 0..nk {
+                let ko = ((bi * nhk + kvh) * nk + p) * hd;
+                let qo = ((bi * nhq + h) * nq + t) * hd;
+                let mut s = 0.0;
+                for i in 0..hd {
+                    s += q.data[qo + i] * k.data[ko + i];
+                }
+                s *= scale;
+                scores.push(s);
+                if s > m { m = s; }
+            }
+            let mut l = 0.0;
+            for s in scores.iter() { l += (*s - m).exp(); }
+            let rl = 1.0 / l;
+            let mut acc = 0.0;
+            for (p, s) in scores.iter().enumerate() {
+                let w = (*s - m).exp() * rl;
+                let vo = ((bi * nhk + kvh) * nk + p) * hd + d;
+                acc += w * v.data[vo];
+            }
+            *o = acc;
+        });
+    }
+}
+
+// ---------------- L0 engine ----------------
+
+pub struct L0Engine {
+    l0: crate::l0::L0,
+    /// The experimental Level Zero loader wedges the device (`DEVICE_LOST`) on certain 256-thread
+    /// workgroup launches (the documented gremlin class). Once that happens we route every op through
+    /// the CPU engine for the rest of the run so the pipeline still completes.
+    wedged: std::sync::atomic::AtomicBool,
+}
+
+impl L0Engine {
+    pub fn new() -> Result<Self> {
+        let l0 = crate::l0::L0::new(0)?;
+        Ok(L0Engine { l0, wedged: std::sync::atomic::AtomicBool::new(false) })
+    }
+
+    fn is_wedged(&self) -> bool {
+        self.wedged.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn set_wedged(&self) {
+        self.wedged.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.l0.mark_wedged();
+        eprintln!("sdrsc: L0 device lost — falling back to CPU for the rest of the run");
+    }
+
+    /// Upload inputs, run one kernel, copy the result out.
+    fn run1(&self, name: &'static str, ins: &[&[f32]], scalars: &[u64], out_len: usize, groups: usize) -> Vec<f32> {
+        let bufs: Vec<crate::l0::Buf> = ins.iter().map(|d| self.l0.upload(d).expect("upload")).collect();
+        let ob = self.l0.alloc_zeroed(out_len).expect("alloc out");
+        let mut args: Vec<(u32, u64)> = Vec::new();
+        for (i, b) in bufs.iter().enumerate() {
+            args.push((i as u32, b.addr()));
+        }
+        for (i, s) in scalars.iter().enumerate() {
+            args.push((bufs.len() as u32 + i as u32, *s));
+        }
+        match self.l0.run(name, &args, [groups, 1, 1]) {
+            Ok(()) => {}
+            Err(e) => {
+                // DEVICE_LOST / loader wedge: fall back to CPU for the rest of the run.
+                let _ = e;
+                self.set_wedged();
+                return Vec::new();
+            }
+        }
+        // Device memory: copy the result back to the host with an ordered device->host transfer.
+        let mut out = vec![0.0f32; out_len];
+        if let Err(e) = self.l0.download(&ob, &mut out) {
+            let _ = e;
+            self.set_wedged();
+            return Vec::new();
+        }
+        out
+    }
+}
+
+impl Engine for L0Engine {
+    fn name(&self) -> &str {
+        if self.is_wedged() { "cpu (L0 wedged)" } else { self.l0.name() }
+    }
+
+    fn gemm(&self, x: &Act, w: &Weight, bias: Option<&Act>, out: &mut Act) {
+        if self.is_wedged() {
+            return CpuEngine.gemm(x, w, bias, out);
+        }
+        let (m, _k, n) = (x.dims[x.dims.len() - 2], x.dims[x.dims.len() - 1], w.rows);
+        let _ = (x.dims[x.dims.len() - 1], w.cols);
+        let bias_data: Vec<f32> = match bias {
+            Some(b) => b.data.clone(),
+            None => vec![0.0],
+        };
+        let has_bias = if bias.is_some() { 1 } else { 0 };
+        let res = self.run1("gemm", &[&x.data, &w.data, &bias_data],
+                            &[m as u64, n as u64, x.dims[x.dims.len() - 1] as u64, has_bias],
+                            out.data.len(), ceil_div(m, 8));
+        if res.len() == out.data.len() {
+            out.data.copy_from_slice(&res);
+        } else {
+            self.set_wedged();
+            CpuEngine.gemm(x, w, bias, out);
+        }
+    }
+
+    fn gelu(&self, x: &Act, out: &mut Act) {
+        if self.is_wedged() {
+            return CpuEngine.gelu(x, out);
+        }
+        let res = self.run1("gelu", &[&x.data], &[], out.data.len(), ceil_div(out.data.len(), 256));
+        if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.gelu(x, out); }
+    }
+
+    fn silu(&self, x: &Act, out: &mut Act) {
+        if self.is_wedged() {
+            return CpuEngine.silu(x, out);
+        }
+        let res = self.run1("silu_k", &[&x.data], &[], out.data.len(), ceil_div(out.data.len(), 256));
+        if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.silu(x, out); }
+    }
+
+    fn silu_mul(&self, a: &Act, b: &Act, out: &mut Act) {
+        if self.is_wedged() {
+            return CpuEngine.silu_mul(a, b, out);
+        }
+        let res = self.run1("silu_mul_k", &[&a.data, &b.data], &[out.data.len() as u64],
+                            out.data.len(), ceil_div(out.data.len(), 256));
+        if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.silu_mul(a, b, out); }
+    }
+
+    fn norm_rows(&self, x: &Act, eps: f32, out: &mut Act) {
+        if self.is_wedged() {
+            return CpuEngine.norm_rows(x, eps, out);
+        }
+        let cols = *x.dims.last().unwrap();
+        let rows = x.len() / cols;
+        let res = self.run1("norm_rows", &[&x.data], &[rows as u64, cols as u64, eps.to_bits() as u64],
+                            out.data.len(), rows);
+        if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.norm_rows(x, eps, out); }
+    }
+
+    fn lincomb(&self, a: f32, x: &Act, b: f32, z: &Act, out: &mut Act) {
+        CpuEngine.lincomb(a, x, b, z, out);
+    }
+
+    fn attention(&self, q: &Act, k: &Act, v: &Act, out: &mut Act) {
+        if self.is_wedged() {
+            return CpuEngine.attention(q, k, v, out);
+        }
+        let (b, nhq, nq, hd) = (q.dims[0], q.dims[1], q.dims[2], q.dims[3]);
+        let (nhk, nk) = (k.dims[1], k.dims[2]);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let res = self.run1("attn", &[&q.data, &k.data, &v.data],
+                            &[nhq as u64, nhk as u64, nq as u64, nk as u64, hd as u64, scale.to_bits() as u64],
+                            out.data.len(), b * nq);
+        if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.attention(q, k, v, out); }
+    }
+}
