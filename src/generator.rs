@@ -27,6 +27,31 @@ impl Generator {
 
     /// Run the full pipeline; returns the decoded RGB image.
     pub fn generate(&mut self, ctx: &mut RunContext) -> Result<RgbImage> {
+        let imgs = self.generate_batch(ctx)?;
+        Ok(imgs.into_iter().next().unwrap_or_else(|| RgbImage {
+            w: 0,
+            h: 0,
+            data: Vec::new(),
+        }))
+    }
+
+    /// Run the full pipeline `batch` times (independent seeds per image).
+    pub fn generate_batch(&mut self, ctx: &mut RunContext) -> Result<Vec<RgbImage>> {
+        let batch = ctx.opt.batch.max(1) as usize;
+        let mut out = Vec::with_capacity(batch);
+        for i in 0..batch {
+            // vary the seed per image in a batch: seed 0 stays fully random, otherwise seed+i
+            if batch > 1 {
+                let base = ctx.opt.seed;
+                ctx.opt.seed = if base == 0 { 0 } else { base + i as u64 };
+            }
+            out.push(self.generate_one(ctx)?);
+        }
+        Ok(out)
+    }
+
+    /// Run the denoise loop + VAE decode once; returns the decoded RGB image.
+    fn generate_one(&mut self, ctx: &mut RunContext) -> Result<RgbImage> {
         let opt = &ctx.opt;
         let eng = ctx.engine.as_ref();
         let (w, h) = (opt.w as usize, opt.h as usize);

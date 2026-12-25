@@ -1,0 +1,756 @@
+//! sdrsc WebUI — a classic (A1111-style) dark theme web front-end for stable-diffusion.rs.
+//!
+//! Run with `sdrsc --webui` or `sdrsc-web`. Serves:
+//!   GET  /                the txt2img tab (classic layout: settings | prompt | output)
+//!   GET  /api/models      models from all configured model directories (typed subdirs)
+//!   GET  /api/config       current configuration (~/.config/stable-diffusion.rs/config.yml)
+//!   POST /api/config       update server/defaults settings; persisted to the config file
+//!   GET  /api/schedules   available schedulers
+//!   POST /txt2img          enqueue a generation job (JSON, form or query encoded)
+//!   GET  /api/queue        full queue state: jobs, running job, paused flag
+//!   POST /api/queue/pause  pause the worker after the current job
+//!   POST /api/queue/resume resume the worker
+//!   GET  /api/progress     {progress, eta, state} for the progress bar
+//!   GET  /api/log          recent log-monitor lines
+//!   GET  /outputs/:file    serve generated images from the outputs dir
+
+use anyhow::Result;
+use axum::extract::State;
+use axum::extract::Path as AxumPath;
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{Html, IntoResponse, Json};
+use axum::routing::{get, post};
+use axum::Router;
+use rand::{Rng, SeedableRng};
+use crate::args::Args;
+use crate::config::{self, Config};
+use std::collections::{HashSet, VecDeque};
+use std::future::IntoFuture as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const ASSETS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/webui");
+
+/// Server-wide state shared with all handlers.
+#[derive(Clone)]
+struct AppState {
+    outputs: PathBuf,
+    cfg: Arc<Mutex<Config>>,
+    inner: Arc<Mutex<Inner>>,
+}
+
+/// Queue/job bookkeeping. Guarded by `Inner`'s mutex.
+#[derive(Default)]
+struct Inner {
+    queue: VecDeque<Job>,
+    /// The job currently being sampled, if any.
+    current: Option<Job>,
+    /// Worker paused: finish the current job, then idle.
+    paused: bool,
+    progress: u32,
+    progress_total: u32,
+    eta_secs: f64,
+    started: Option<Instant>,
+    log: VecDeque<String>,
+    /// Files being written right now (hidden from listings until the job finishes).
+    pending_files: HashSet<String>,
+    job_count: u64,
+    /// Total steps across all queued+current jobs, for the progress bar.
+    queued_steps: u64,
+}
+
+#[derive(Clone)]
+struct Job {
+    args: Args,
+    /// Output file name(s) this job will produce (batch -> <stem>-<i><ext>).
+    outputs: Vec<String>,
+    submitted: Instant,
+}
+
+impl Job {
+    fn primary_output(&self) -> String {
+        self.outputs.first().cloned().unwrap_or_default()
+    }
+}
+
+/// Parse generation parameters out of whatever the browser sent (JSON or form/query).
+fn parse_txt2img(app: &AppState, body: &str, content_type: Option<&str>) -> Result<Job, String> {
+    let cfg = app.cfg.lock().unwrap().clone();
+    let d = &cfg.defaults;
+    let mut model: Option<PathBuf> = None;
+    let mut prompt = String::new();
+    let mut negative_prompt = String::new();
+    let mut w: u32 = d.w;
+    let mut h: u32 = d.h;
+    let mut steps: u32 = d.steps;
+    let mut cfg_scale: f32 = d.cfg_scale;
+    let mut seed: i64 = d.seed;
+    let mut schedule = d.schedule.clone();
+    let mut backend = d.backend.clone();
+    let mut batch: u32 = d.batch.max(1);
+
+    let ct = content_type.unwrap_or("");
+    let mut json: Option<serde_json::Value> = None;
+    if ct.contains("application/json") || body.trim_start().starts_with('{') {
+        json = Some(
+            serde_json::from_str(body)
+                .map_err(|e| format!("invalid JSON body: {e}"))?,
+        );
+    }
+    let get = |k: &str| -> Option<String> {
+        if let Some(v) = json.as_ref().and_then(|j| j.get(k)).filter(|v| !v.is_null()) {
+            return Some(if v.is_string() {
+                v.as_str().unwrap_or("").to_string()
+            } else {
+                v.to_string()
+            });
+        }
+        None
+    };
+    // form / query encoded fallback
+    let mut form: Vec<(String, String)> = Vec::new();
+    if json.is_none() {
+        for pair in body.split('&').filter(|p| !p.is_empty()) {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            form.push((urldecode(k), urldecode(v)));
+        }
+    }
+    let fget = |k: &str| -> Option<String> {
+        get(k).or_else(|| {
+            form.iter()
+                .find(|(fk, _)| fk == k)
+                .map(|(_, v)| v.clone())
+        })
+    };
+
+    if let Some(m) = fget("model") {
+        if !m.is_empty() && m != "random" {
+            model = Some(resolve_model(&cfg, &m));
+        }
+    }
+    if let Some(s) = fget("prompt") { prompt = s; }
+    if let Some(s) = fget("negative_prompt") { negative_prompt = s; }
+    if let Some(s) = fget("schedule") { schedule = s; }
+    if let Some(s) = fget("backend") { backend = s; }
+    if let Some(s) = fget("w") { w = s.trim().parse().map_err(|_| "w must be a number")?; }
+    if let Some(s) = fget("h") { h = s.trim().parse().map_err(|_| "h must be a number")?; }
+    if let Some(s) = fget("steps") { steps = s.trim().parse().map_err(|_| "steps must be a number")?; }
+    if let Some(s) = fget("cfg_scale") { cfg_scale = s.trim().parse().map_err(|_| "cfg_scale must be a number")?; }
+    if let Some(s) = fget("seed") {
+        let s = s.trim();
+        // -1 / empty / "random" => random seed per job
+        seed = if s.is_empty() || s == "random" || s == "-1" {
+            -1
+        } else {
+            s.parse::<i64>().map_err(|_| "seed must be a number or -1")?
+        };
+    }
+    if let Some(s) = fget("batch") { batch = s.trim().parse().map_err(|_| "batch must be a number")?; }
+    if batch == 0 {
+        batch = 1;
+    }
+    if batch > 64 {
+        return Err("batch size capped at 64".into());
+    }
+
+    if w == 0 || h == 0 || w % 8 != 0 || h % 8 != 0 {
+        return Err("width/height must be non-zero multiples of 8".into());
+    }
+    if !matches!(backend.as_str(), "l0" | "vulkan" | "cpu") {
+        return Err("backend must be one of l0, vulkan, cpu".into());
+    }
+    let model = model.unwrap_or_else(|| random_model(&cfg));
+    if !model.exists() {
+        return Err(format!("model not found: {}", model.display()));
+    }
+
+    let seed_final: u64 = if seed < 0 {
+        let mut rng = rand::rngs::StdRng::from_entropy();
+        rng.gen()
+    } else {
+        seed as u64
+    };
+
+    let outputs = batch_output_names(&model, seed_final, batch);
+    let out = if batch > 1 { PathBuf::from("-") } else { app.outputs.join(outputs[0].as_str()) };
+    let args = Args {
+        model,
+        prompt,
+        negative_prompt,
+        output: out,
+        w,
+        h,
+        steps,
+        cfg_scale,
+        seed: seed_final,
+        schedule,
+        clip_skip: 1,
+        text_encoder2: String::new(),
+        backend,
+        batch,
+        init_image: None,
+        strength: 1.0,
+        save_latents: None,
+        verbose: false,
+    };
+    Ok(Job {
+        args,
+        outputs,
+        submitted: Instant::now(),
+    })
+}
+
+/// Resolve a model request: bare names are looked up in every configured model dir.
+fn resolve_model(cfg: &Config, name: &str) -> PathBuf {
+    let p = Path::new(name);
+    if p.is_absolute() || name.contains('/') {
+        return config::expand_tilde(p);
+    }
+    for dir in cfg.model_search_dirs() {
+        let cand = dir.join(p);
+        if cand.exists() {
+            return cand;
+        }
+    }
+    // not found anywhere: return the first candidate for a good error message
+    cfg.model_search_dirs()
+        .first()
+        .map(|d| d.join(p))
+        .unwrap_or_else(|| PathBuf::from(name))
+}
+
+/// Pick a random model from the configured dirs (empty path if none exist).
+fn random_model(cfg: &Config) -> PathBuf {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for dir in cfg.model_search_dirs() {
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_file() {
+                    let l = p.to_string_lossy().to_lowercase();
+                    if l.ends_with(".gguf") || l.ends_with(".ckpt") || l.ends_with(".safetensors") {
+                        files.push(p);
+                    }
+                }
+            }
+        }
+    }
+    if files.is_empty() {
+        return PathBuf::new();
+    }
+    let mut rng = rand::rngs::StdRng::from_entropy();
+    files.swap_remove(rng.gen_range(0..files.len()))
+}
+
+/// Output file names for a job: single -> `<seed>.png`; batch -> `<model>-<seed>-<i>.png`.
+/// The extension is always an image format (the model file's own extension is irrelevant).
+fn batch_output_names(model: &Path, seed: u64, batch: u32) -> Vec<String> {
+    let stem = model
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "out".into());
+    if batch <= 1 {
+        vec![format!("{seed}.png")]
+    } else {
+        (0..batch)
+            .map(|i| format!("{stem}-{seed}-{i}.png"))
+            .collect()
+    }
+}
+
+fn urldecode(s: &str) -> String {
+    let mut out: Vec<u8> = Vec::with_capacity(s.len());
+    let mut it = s.bytes();
+    loop {
+        let b = match it.next() { Some(b) => b, None => break };
+        match b {
+            b'+' => out.push(b' '),
+            b'%' => {
+                let h: Vec<u8> = it.by_ref().take(2).collect();
+                if h.len() == 2 {
+                    if let Ok(v) = u8::from_str_radix(std::str::from_utf8(&h).unwrap_or("00"), 16) {
+                        out.push(v);
+                    }
+                }
+            }
+            _ => out.push(b),
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// WebUI entry point. CLI flags override the config file; the config file is the
+/// persistent store for everything else (host, port, proxy, model dirs, defaults).
+pub fn serve(cli_args: &[String]) -> Result<()> {
+    let mut cfg = Config::load()?;
+    let mut cli_model: Option<String> = None;
+    let mut i = 0;
+    while i < cli_args.len() {
+        match cli_args[i].as_str() {
+            "--model" | "-m" => {
+                i += 1;
+                if let Some(a) = cli_args.get(i) {
+                    cli_model = Some(a.clone());
+                }
+            }
+            "--host" => {
+                i += 1;
+                if let Some(a) = cli_args.get(i) {
+                    cfg.server.host = a.clone();
+                }
+            }
+            "--port" => {
+                i += 1;
+                if let Some(a) = cli_args.get(i) {
+                    cfg.server.port = a.parse().expect("--port must be a number");
+                }
+            }
+            other if other.starts_with("--port=") => {
+                cfg.server.port = other["--port=".len()..].parse().expect("--port= must be a number");
+            }
+            other if other.starts_with("--host=") => {
+                cfg.server.host = other["--host=".len()..].to_string();
+            }
+            other if !other.starts_with("--") => {
+                cli_model = Some(other.to_string());
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    // a bare CLI model path becomes an extra search dir
+    if let Some(m) = &cli_model {
+        let p = config::expand_tilde(Path::new(m));
+        if p.is_dir() && !cfg.model_dirs.contains(&p) {
+            cfg.model_dirs.push(p);
+        }
+    }
+    cfg.save()?;
+
+    let outputs = std::fs::canonicalize({
+        std::fs::create_dir_all("outputs/webui")?;
+        PathBuf::from("outputs/webui")
+    })?;
+
+    let state = AppState {
+        outputs,
+        cfg: Arc::new(Mutex::new(cfg)),
+        inner: Arc::new(Mutex::new(Inner::default())),
+    };
+    let worker_state = state.clone();
+    std::thread::spawn(move || generation_worker(worker_state));
+
+    let rt = tokio::runtime::Runtime::new()?;
+    let host = state.cfg.lock().unwrap().server.host.clone();
+    let port = state.cfg.lock().unwrap().server.port;
+    let cfg_path = config::config_path();
+    let app = Router::new()
+        .route("/", get(index))
+        .route("/webui/{*file}", get(static_asset))
+        .route("/api/config", get(api_config).post(api_config_put))
+        .route("/api/models", get(api_models))
+        .route("/api/schedules", get(api_schedules))
+        .route("/api/progress", get(api_progress))
+        .route("/api/queue", get(api_queue))
+        .route("/api/queue/pause", post(api_queue_pause))
+        .route("/api/queue/resume", post(api_queue_resume))
+        .route("/api/log", get(api_log))
+        .route("/txt2img", post(txt2img))
+        .route("/outputs/{file}", get(serve_output))
+        .with_state(state);
+
+    let addr = format!("{host}:{port}");
+    println!("sdrsc-web: classic WebUI on http://{addr} (config: {})", cfg_path.display());
+    let listener = rt
+        .block_on(tokio::net::TcpListener::bind(&addr))
+        .map_err(|e| anyhow::anyhow!("bind {addr}: {e}"))?;
+    rt.block_on(axum::serve(listener, app.into_make_service()).into_future())
+        .map_err(|e| anyhow::anyhow!("server error: {e}"))?;
+    Ok(())
+}
+
+async fn index() -> impl IntoResponse {
+    let html = std::fs::read_to_string(format!("{ASSETS_DIR}/index.html"))
+        .unwrap_or_else(|_| "<h1>sdrsc-web</h1><p>webui/index.html missing</p>".into());
+    Html(html)
+}
+
+/// Serve files from the webui/ assets dir (style.css, app.js, ...). No path traversal.
+async fn static_asset(AxumPath(file): AxumPath<String>) -> axum::response::Response {
+    if file.contains("..") || file.starts_with('.') || file.contains("//") {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let path = Path::new(ASSETS_DIR).join(std::path::Path::new(&file));
+    match std::fs::canonicalize(&path) {
+        Ok(p) if p.starts_with(ASSETS_DIR) => match std::fs::read(&p) {
+            Ok(bytes) => {
+                let mime = match p.extension().and_then(|e| e.to_str()).unwrap_or("") {
+                    "css" => "text/css; charset=utf-8",
+                    "js" | "mjs" => "text/javascript; charset=utf-8",
+                    "html" => "text/html; charset=utf-8",
+                    "png" => "image/png",
+                    "svg" => "image/svg+xml",
+                    "ico" => "image/x-icon",
+                    "ttf" => "font/ttf",
+                    _ => "application/octet-stream",
+                };
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "no-cache")],
+                    bytes,
+                )
+                    .into_response()
+            }
+            Err(_) => StatusCode::NOT_FOUND.into_response(),
+        },
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// Current configuration (for the UI: defaults, model dirs, host/port/proxy).
+async fn api_config(State(app): State<AppState>) -> Json<serde_json::Value> {
+    let cfg = app.cfg.lock().unwrap().clone();
+    Json(config_json(&cfg))
+}
+
+fn config_json(cfg: &Config) -> serde_json::Value {
+    serde_json::json!({
+        "server": { "host": cfg.server.host, "port": cfg.server.port, "proxy": cfg.server.proxy },
+        "model_dirs": cfg.model_dirs.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
+        "models_dir": cfg.models_dir.to_string_lossy(),
+        "model_search_dirs": cfg.model_search_dirs().iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
+        "defaults": {
+            "steps": cfg.defaults.steps,
+            "cfg_scale": cfg.defaults.cfg_scale,
+            "w": cfg.defaults.w,
+            "h": cfg.defaults.h,
+            "schedule": cfg.defaults.schedule,
+            "backend": cfg.defaults.backend,
+            "seed": cfg.defaults.seed,
+            "batch": cfg.defaults.batch,
+        },
+        "config_path": config::config_path().to_string_lossy(),
+    })
+}
+
+/// Update persisted settings: server (host/port/proxy) and/or generation defaults.
+async fn api_config_put(
+    State(app): State<AppState>,
+    body: String,
+) -> axum::response::Response {
+    let v: serde_json::Value = match serde_json::from_str(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("invalid JSON: {e}") })),
+            )
+                .into_response()
+        }
+    };
+    {
+        let mut cfg = app.cfg.lock().unwrap();
+        if let Some(server) = v.get("server") {
+            if let Some(h) = server.get("host").and_then(|v| v.as_str()) {
+                cfg.server.host = h.to_string();
+            }
+            if let Some(p) = server.get("port").and_then(|v| v.as_u64()) {
+                cfg.server.port = p as u16;
+            }
+            if let Some(p) = server.get("proxy").and_then(|v| v.as_str()) {
+                cfg.server.proxy = p.to_string();
+            }
+        }
+        if let Some(d) = v.get("defaults") {
+            let dd = &mut cfg.defaults;
+            if let Some(x) = d.get("steps").and_then(|v| v.as_u64()) { dd.steps = x as u32; }
+            if let Some(x) = d.get("cfg_scale").and_then(|v| v.as_f64()) { dd.cfg_scale = x as f32; }
+            if let Some(x) = d.get("w").and_then(|v| v.as_u64()) { dd.w = x as u32; }
+            if let Some(x) = d.get("h").and_then(|v| v.as_u64()) { dd.h = x as u32; }
+            if let Some(x) = d.get("schedule").and_then(|v| v.as_str()) { dd.schedule = x.into(); }
+            if let Some(x) = d.get("backend").and_then(|v| v.as_str()) { dd.backend = x.into(); }
+            if let Some(x) = d.get("seed").and_then(|v| v.as_i64()) { dd.seed = x; }
+            if let Some(x) = d.get("batch").and_then(|v| v.as_u64()) { dd.batch = (x as u32).max(1); }
+        }
+        if let Some(dirs) = v.get("model_dirs").and_then(|v| v.as_array()) {
+            cfg.model_dirs = dirs
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(|s| config::expand_tilde(Path::new(s)))
+                .collect();
+        }
+        if let Some(md) = v.get("models_dir").and_then(|v| v.as_str()) {
+            cfg.models_dir = config::expand_tilde(Path::new(md));
+        }
+        let save = cfg.save();
+        let snapshot = config_json(&cfg);
+        drop(cfg);
+        return match save {
+            Ok(()) => Json(serde_json::json!({ "ok": true, "config": snapshot })).into_response(),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("save failed: {e}") })),
+            )
+                .into_response(),
+        };
+    }
+}
+
+/// Models from every configured search dir, grouped by directory (type).
+async fn api_models(State(app): State<AppState>) -> Json<serde_json::Value> {
+    let cfg = app.cfg.lock().unwrap().clone();
+    let mut groups: Vec<serde_json::Value> = Vec::new();
+    for dir in cfg.model_search_dirs() {
+        let mut files: Vec<String> = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                if e.path().is_file() {
+                    if let Some(name) = e.file_name().to_str() {
+                        let l = name.to_lowercase();
+                        if l.ends_with(".gguf")
+                            || l.ends_with(".ckpt")
+                            || l.ends_with(".safetensors")
+                            || l.ends_with(".pt")
+                        {
+                            files.push(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        files.sort();
+        let type_name = dir
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        groups.push(serde_json::json!({
+            "dir": dir.to_string_lossy(),
+            "type": type_name,
+            "models": files,
+        }));
+    }
+    Json(serde_json::json!({ "groups": groups }))
+}
+
+const SCHEDULES: &[&str] = &["euler", "euler_a", "heun", "dpm2", "dpm_fast", "lcm"];
+
+async fn api_schedules() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "schedules": SCHEDULES }))
+}
+
+/// Full queue view for the UI.
+async fn api_queue(State(app): State<AppState>) -> Json<serde_json::Value> {
+    let inner = app.inner.lock().unwrap();
+    Json(serde_json::json!({
+        "paused": inner.paused,
+        "running": inner.current.is_some(),
+        "jobs": inner.queue.iter().map(job_json).collect::<Vec<_>>(),
+        "current": inner.current.as_ref().map(job_json),
+        "progress": inner.progress,
+        "progress_total": inner.progress_total,
+        "queued_steps": inner.queued_steps,
+        "jobs_done": inner.job_count,
+    }))
+}
+
+fn job_json(j: &Job) -> serde_json::Value {
+    serde_json::json!({
+        "model": j.args.model.to_string_lossy(),
+        "prompt": j.args.prompt,
+        "negative_prompt": j.args.negative_prompt,
+        "seed": j.args.seed,
+        "steps": j.args.steps,
+        "cfg_scale": j.args.cfg_scale,
+        "w": j.args.w,
+        "h": j.args.h,
+        "schedule": j.args.schedule,
+        "backend": j.args.backend,
+        "batch": j.args.batch,
+        "outputs": j.outputs,
+        "waiting_secs": j.submitted.elapsed().as_secs(),
+    })
+}
+
+async fn api_progress(State(app): State<AppState>) -> Json<serde_json::Value> {
+    let inner = app.inner.lock().unwrap();
+    Json(serde_json::json!({
+        "state": if inner.paused { "paused" } else if inner.current.is_some() { "running" } else if !inner.queue.is_empty() { "pending" } else { "idle" },
+        "paused": inner.paused,
+        "progress": inner.progress,
+        "progress_total": inner.progress_total,
+        "queued": inner.queue.len(),
+        "queued_steps": inner.queued_steps,
+        "jobs_done": inner.job_count,
+        "pending_file": inner.current.as_ref().map(|j| j.primary_output()).unwrap_or_default(),
+    }))
+}
+
+async fn api_log(State(app): State<AppState>) -> Json<serde_json::Value> {
+    let inner = app.inner.lock().unwrap();
+    Json(serde_json::json!({ "log": inner.log }))
+}
+
+fn push_log(inner: &mut Inner, line: String) {
+    inner.log.push_back(line);
+    while inner.log.len() > 500 {
+        inner.log.pop_front();
+    }
+}
+
+async fn txt2img(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    body: String,
+) -> axum::response::Response {
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let job = match parse_txt2img(&app, &body, content_type.as_deref()) {
+        Ok(j) => j,
+        Err(e) => {
+            let mut inner = app.inner.lock().unwrap();
+            push_log(&mut inner, format!("sdrsc-web: rejected request: {e}"));
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e })),
+            )
+                .into_response();
+        }
+    };
+    let fname = job.primary_output();
+    {
+        let mut inner = app.inner.lock().unwrap();
+        inner.queued_steps += job.args.steps as u64 * job.args.batch as u64;
+        for f in &job.outputs {
+            inner.pending_files.insert(f.clone());
+        }
+        inner.queue.push_back(job);
+        push_log(&mut inner, format!("sdrsc-web: queued {fname}"));
+    }
+    (StatusCode::OK, Json(serde_json::json!({ "file": fname }))).into_response()
+}
+
+async fn api_queue_pause(State(app): State<AppState>) -> impl IntoResponse {
+    let mut inner = app.inner.lock().unwrap();
+    inner.paused = true;
+    push_log(&mut inner, "sdrsc-web: queue paused (current job finishes)".into());
+    Json(serde_json::json!({ "paused": true }))
+}
+
+async fn api_queue_resume(State(app): State<AppState>) -> impl IntoResponse {
+    let mut inner = app.inner.lock().unwrap();
+    inner.paused = false;
+    push_log(&mut inner, "sdrsc-web: queue resumed".into());
+    Json(serde_json::json!({ "paused": false }))
+}
+
+async fn serve_output(
+    State(app): State<AppState>,
+    AxumPath(file): AxumPath<String>,
+) -> axum::response::Response {
+    // no path traversal
+    if file.contains("..") || file.contains('/') || file.starts_with('.') {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let path = app.outputs.join(std::path::Path::new(&file));
+    match std::fs::canonicalize(&path) {
+        Ok(p) if p.starts_with(&app.outputs) => match std::fs::read(&path) {
+            Ok(bytes) => {
+                let mime = if file.ends_with(".png") { "image/png" } else { "image/jpeg" };
+                (
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, mime), (header::CACHE_CONTROL, "no-cache")],
+                    bytes,
+                )
+                    .into_response()
+            }
+            Err(_) => StatusCode::NOT_FOUND.into_response(),
+        },
+        _ => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// Background worker: one generation at a time, FIFO, honoring the pause flag.
+fn generation_worker(app: AppState) {
+    loop {
+        // decide what to run this tick
+        let job = {
+            let mut inner = app.inner.lock().unwrap();
+            if inner.paused {
+                None
+            } else {
+                match inner.queue.pop_front() {
+                    Some(j) => {
+                        inner.current = Some(j.clone());
+                        inner.progress = 0;
+                        inner.progress_total = j.args.steps;
+                        inner.eta_secs = 0.0;
+                        inner.started = Some(Instant::now());
+                        inner.queued_steps = inner.queued_steps.saturating_sub(
+                            j.args.steps as u64 * j.args.batch as u64,
+                        );
+                        Some(j)
+                    }
+                    None => {
+                        inner.current = None;
+                        None
+                    }
+                }
+            }
+        };
+        let Some(job) = job else {
+            std::thread::sleep(Duration::from_millis(250));
+            continue;
+        };
+
+        {
+            let mut inner = app.inner.lock().unwrap();
+            inner.log.push_back(format!(
+                "sdrsc-web: generating {} ({}x{}, steps={}, cfg={}, seed={}, batch={})",
+                job.primary_output(),
+                job.args.w,
+                job.args.h,
+                job.args.steps,
+                job.args.cfg_scale,
+                job.args.seed,
+                job.args.batch
+            ));
+            while inner.log.len() > 500 {
+                inner.log.pop_front();
+            }
+        }
+
+        let worker = app.clone();
+        let outcome = crate::generate_from_args(job.args.clone(), move |line| {
+            let mut inner = worker.inner.lock().unwrap();
+            inner.log.push_back(line);
+            while inner.log.len() > 500 {
+                inner.log.pop_front();
+            }
+        });
+
+        {
+            let mut inner = app.inner.lock().unwrap();
+            inner.progress = inner.progress_total;
+            inner.current = None;
+            match outcome {
+                Ok(()) => {
+                    inner.job_count += 1;
+                    for f in &job.outputs {
+                        inner.pending_files.remove(f);
+                    }
+                    inner.started = None;
+                }
+                Err(e) => {
+                    inner.log.push_back(format!("sdrsc-web: FAILED: {e:#}"));
+                    // remove partially-written images so the gallery stays consistent
+                    for f in &job.outputs {
+                        let _ = std::fs::remove_file(app.outputs.join(f));
+                    }
+                }
+            }
+        }
+    }
+}

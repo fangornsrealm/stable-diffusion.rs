@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>sdrsc — stable-diffusion.rs WebUI</title>
+<link rel="stylesheet" href="/webui/style.css">
+</head>
+<body class="dark">
+<div id="topBar">
+  <span id="logo">sdrsc</span>
+  <span id="tagline">stable-diffusion.rs · classic WebUI</span>
+  <span class="spacer"></span>
+  <span id="statusLight" class="status idle" title="server state">idle</span>
+  <button id="pauseBtn" class="gr-button" title="pause the queue after the current job">⏸ Pause</button>
+</div>
+
+<div id="main">
+  <!-- ================= left column: settings ================= -->
+  <div id="leftCol">
+    <div class="gr-box" id="settingsBox">
+      <div class="gr-block-title">Stable-diffusion model</div>
+      <div class="row">
+        <select id="model" class="gr-input" title="model (grouped by type directory)"></select>
+        <button id="modelRandom" class="gr-button" title="random model per job">🎲</button>
+        <button id="refreshModels" class="gr-button" title="reload model list">↻</button>
+      </div>
+      <div class="row">
+        <label class="gr-input-label" for="backend">Backend</label>
+        <select id="backend" class="gr-input">
+          <option value="l0">l0 (Level Zero / Intel Arc)</option>
+          <option value="vulkan">vulkan</option>
+          <option value="cpu">cpu</option>
+        </select>
+      </div>
+
+      <div class="gr-block-title border-b-2">Sampling</div>
+      <div class="row slider-row">
+        <label class="gr-input-label">Sampling Steps</label>
+        <input type="range" id="steps" min="1" max="100" value="20">
+        <input type="number" id="steps_num" class="gr-input num" min="1" max="100" value="20">
+      </div>
+      <div class="row slider-row">
+        <label class="gr-input-label">CFG Scale</label>
+        <input type="range" id="cfg_scale" min="0.5" max="20" step="0.5" value="7">
+        <input type="number" id="cfg_scale_num" class="gr-input num" min="0.5" max="30" step="0.5" value="7">
+      </div>
+      <div class="row">
+        <label class="gr-input-label" for="schedule">Sampler / Schedule</label>
+        <select id="schedule" class="gr-input"></select>
+      </div>
+
+      <div class="gr-block-title border-b-2">Size</div>
+      <div class="row">
+        <label class="gr-input-label">Width</label>
+        <input type="number" id="w" class="gr-input num" value="512" step="8" min="64">
+        <label class="gr-input-label">Height</label>
+        <input type="number" id="h" class="gr-input num" value="512" step="8" min="64">
+      </div>
+      <div class="row" id="resButtons"></div>
+
+      <div class="gr-block-title border-b-2">Seed</div>
+      <div class="row">
+        <input type="text" id="seed" class="gr-input" value="-1" placeholder="-1 = random">
+        <button id="seedRandom" class="gr-button" title="random seed (-1)">🎲</button>
+        <button id="seedRecycle" class="gr-button" title="last seed">♻</button>
+      </div>
+
+      <div class="gr-block-title border-b-2">Batch</div>
+      <div class="row">
+        <label class="gr-input-label" for="batch">Batch size</label>
+        <input type="number" id="batch" class="gr-input num" value="1" min="1" max="64">
+        <span class="infotext">per job</span>
+      </div>
+    </div>
+
+    <div class="gr-box">
+      <div class="gr-block-title border-b-2">Server settings (saved to config)</div>
+      <div class="row">
+        <label class="gr-input-label" for="cfgHost">Host</label>
+        <input type="text" id="cfgHost" class="gr-input" placeholder="127.0.0.1">
+        <label class="gr-input-label" for="cfgPort">Port</label>
+        <input type="number" id="cfgPort" class="gr-input num" placeholder="7860">
+      </div>
+      <div class="row">
+        <label class="gr-input-label" for="cfgProxy">Proxy</label>
+        <input type="text" id="cfgProxy" class="gr-input" placeholder="(none)">
+      </div>
+      <div class="row">
+        <button id="saveConfig" class="gr-button">Save settings</button>
+        <span id="configPath" class="infotext"></span>
+      </div>
+    </div>
+  </div>
+
+  <!-- ================= middle column: prompt ================= -->
+  <div id="midCol">
+    <div class="gr-box">
+      <div class="gr-block-title">Stable Diffusion</div>
+      <label class="gr-input-label" for="prompt">Prompt</label>
+      <textarea id="prompt" class="gr-input" rows="6" placeholder="a cat sitting on a mat"></textarea>
+      <label class="gr-input-label" for="negative_prompt">Negative prompt</label>
+      <textarea id="negative_prompt" class="gr-input" rows="3" placeholder="lowres, bad anatomy"></textarea>
+      <div class="row">
+        <button id="generate" class="gr-button primary big" title="run immediately (interrupts nothing; queues if busy)">Generate</button>
+        <button id="enqueue" class="gr-button big" title="add to the queue">Enqueue</button>
+        <button id="clearAll" class="gr-button" title="clear prompt and seed">Clear</button>
+      </div>
+    </div>
+
+    <div class="gr-box">
+      <div class="gr-block-title border-b-2">Queue <span id="queueCount"></span></div>
+      <table id="queueTable">
+        <thead><tr><th>#</th><th>state</th><th>model</th><th>size</th><th>steps</th><th>batch</th><th>seed</th><th>waiting</th></tr></thead>
+        <tbody id="queueBody"></tbody>
+      </table>
+      <div class="infotext" id="queueInfo"></div>
+    </div>
+
+    <div class="gr-box log-monitor" id="logBox">
+      <div class="gr-block-title">Log</div>
+      <pre id="logText"></pre>
+    </div>
+  </div>
+
+  <!-- ================= right column: output ================= -->
+  <div id="rightCol">
+    <div class="gr-box" id="outputBox">
+      <div class="gr-block-title border-b-2">Output</div>
+      <div id="progressDiv" class="progressDiv"><div id="progressPct" class="progress"></div></div>
+      <div id="etaText" class="infotext"></div>
+      <div id="resultWrap"><img id="resultImg" alt="" style="display:none"><div id="placeholder">no image yet</div></div>
+      <div id="resultMeta" class="popup-metadata"></div>
+    </div>
+    <div class="gr-box">
+      <div class="gr-block-title border-b-2">Gallery <span id="galleryCount"></span></div>
+      <div id="gallery"></div>
+    </div>
+  </div>
+</div>
+
+<script src="/webui/app.js"></script>
+</body>
+</html>

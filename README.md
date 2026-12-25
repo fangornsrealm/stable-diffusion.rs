@@ -46,3 +46,40 @@ cargo build --release
 ```
 
 Kernels: edit `src/l0/ocl/sd.cl`, then `tools/gen_l0.sh` (requires `ocloc`).
+## WebUI (classic A1111-style theme)
+
+A classic Stable-Diffusion-WebUI-style dark theme (square teal-on-black, modeled on the
+`sdnext` black-teal theme) served by the same binary:
+
+```
+./target/release/sdrsc --webui [--model models] [--host 127.0.0.1] [--port 7860]
+# or equivalently:
+./target/release/sdrsc-web [--model models] [--port 7860]
+```
+
+### Configuration: `~/.config/stable-diffusion.rs/config.yml`
+
+Created on first run. Holds the server setup (`host`, `port`, `proxy`), the model
+directories and the generation defaults (steps, cfg, size, schedule, backend, seed, batch).
+The model dropdown is grouped by model *type*: every subdirectory of
+`models_dir` (default `~/.local/share/stable-diffusion.rs/models/`) is one type
+(`checkpoints`, `loras`, `vae`, ...); extra directories can be listed in `model_dirs`.
+
+### Queue
+
+Jobs are queued FIFO by a background worker (one at a time). **Enqueue** adds a job
+without waiting; **Generate** runs one and tracks it; **⏸ Pause / ▶ Resume** (top bar or
+`POST /api/queue/pause|resume`) pauses the worker between jobs. Each job carries its own
+seed (`-1`/`random` = random per job) and batch size; batch outputs are named
+`<model>-<seed>-<i>.png`.
+
+- `GET /` — three-column classic layout: settings (model, backend, steps/CFG sliders,
+  sampler, resolution presets, seed) | prompt / negative prompt / Generate | output with
+  progress bar, log monitor and a session gallery.
+- `POST /txt2img` — JSON or form-encoded; queued FIFO by a background worker, one job at
+  a time. Outputs land in `outputs/webui/<seed>.png` (batch: `<model>-<seed>-<i>.png`).
+- `GET /api/models`, `/api/schedules`, `/api/progress`, `/api/log`, `/api/queue`,
+  `POST /api/queue/pause|resume`, `GET|POST /api/config`, `/outputs/<seed>.png`.
+
+The frontend is plain HTML/CSS/JS in `webui/` (no build step); the server is axum in
+`src/webui.rs` (feature `webui`, on by default; `--no-default-features` strips it).

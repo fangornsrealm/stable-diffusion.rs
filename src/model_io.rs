@@ -136,7 +136,9 @@ pub struct RunContext {
 
 impl RunContext {
     pub fn new(opt: Args) -> Result<Self> {
-        let engine: Box<dyn Engine> = if opt.use_gpu() {
+        let engine: Box<dyn Engine> = if opt.use_vulkan() {
+            Box::new(crate::ops::VulkanEngine::new(0)?)
+        } else if opt.use_gpu() {
             Box::new(crate::ops::L0Engine::new()?)
         } else {
             Box::new(CpuEngine)

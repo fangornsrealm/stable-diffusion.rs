@@ -16,6 +16,28 @@ indicatif = { version = "0.18.6", default-features = false }
 rayon = "1"
 libloading = "0.9"
 getrandom = "0.2"
+ash = "0.38"
+axum = { version = "0.8", optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"], optional = true }
+serde_json = { version = "1", optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_yaml_ng = { version = "0.10", optional = true }
+
+[features]
+default = ["webui"]
+webui = ["dep:axum", "dep:tokio", "dep:serde_json", "dep:serde_yaml_ng"]
+
+[lib]
+name = "sdrsc_lib"
+path = "src/lib.rs"
+
+[[bin]]
+name = "sdrsc"
+path = "src/main.rs"
+
+[[bin]]
+name = "sdrsc-web"
+path = "src/bin/webui.rs"
 
 [profile.release]
 opt-level = 3

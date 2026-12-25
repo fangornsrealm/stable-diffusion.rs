@@ -39,7 +39,7 @@ pub struct Args {
     /// Text encoder (clip_l / t5) for DiT-style models; empty = auto
     #[arg(long, default_value = "")]
     pub text_encoder2: String,
-    /// Backend: l0 (Level Zero / Intel Arc) or cpu
+    /// Backend: l0 (Level Zero / Intel Arc), vulkan (Vulkan, via ash) or cpu
     #[arg(long, default_value = "l0")]
     pub backend: String,
     /// Batch size
@@ -74,6 +74,9 @@ impl Args {
         None // BPE vocab lives inside the GGUF; no external file needed
     }
     pub fn use_gpu(&self) -> bool {
-        self.backend == "l0"
+        self.backend == "l0" || self.backend == "vulkan"
+    }
+    pub fn use_vulkan(&self) -> bool {
+        self.backend == "vulkan"
     }
 }
