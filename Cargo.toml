@@ -17,6 +17,9 @@ rayon = "1"
 libloading = "0.9"
 getrandom = "0.2"
 ash = "0.38"
+# "nvrtc" is for the Ptx newtype only (cudarc gates CudaContext::load_module behind it); the actual
+# NVRTC compilation goes through src/cuda/nvrtc.rs (feature `cuda-rtc`), as in rustingstrata-intel.
+cudarc = { version = "0.19", default-features = false, features = ["std", "driver", "dynamic-loading", "cuda-12080", "nvrtc"] }
 axum = { version = "0.8", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"], optional = true }
 serde_json = { version = "1", optional = true }
@@ -26,6 +29,9 @@ serde_yaml_ng = { version = "0.10", optional = true }
 [features]
 default = ["webui"]
 webui = ["dep:axum", "dep:tokio", "dep:serde_json", "dep:serde_yaml_ng"]
+# Compile src/cuda/kernels.cu with NVRTC at run time and cache the cubin on disk. Without it the
+# prebuilt cubin embedded by `include_bytes!` (src/cuda/bin/*.cubin) is used.
+cuda-rtc = []
 
 [lib]
 name = "sdrsc_lib"

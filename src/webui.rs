@@ -157,8 +157,8 @@ fn parse_txt2img(app: &AppState, body: &str, content_type: Option<&str>) -> Resu
     if w == 0 || h == 0 || w % 8 != 0 || h % 8 != 0 {
         return Err("width/height must be non-zero multiples of 8".into());
     }
-    if !matches!(backend.as_str(), "l0" | "vulkan" | "cpu") {
-        return Err("backend must be one of l0, vulkan, cpu".into());
+    if !matches!(backend.as_str(), "l0" | "vulkan" | "cuda" | "cpu") {
+        return Err("backend must be one of l0, vulkan, cuda, cpu".into());
     }
     let model = model.unwrap_or_else(|| random_model(&cfg));
     if !model.exists() {

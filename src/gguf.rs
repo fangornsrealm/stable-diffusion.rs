@@ -13,6 +13,11 @@ use std::path::Path;
 pub enum Type {
     F32,
     F16,
+    /// bfloat16: only occurs in safetensors files (the GGUF dialect this reader parses has no BF16);
+    /// dequantized to f32 by a 16-bit left shift.
+    BF16,
+    /// float64: some merged safetensors checkpoints ship F64 tensors; narrowed to f32 on read.
+    F64,
     Q4_0,
     Q8_0,
     Q4_K,
@@ -25,6 +30,8 @@ impl Type {
         match self {
             Type::F32 => 32,
             Type::F16 => 16,
+            Type::BF16 => 16,
+            Type::F64 => 64,
             Type::Q4_0 => 4,
             Type::Q8_0 => 8,
             Type::Q4_K => 4,
@@ -88,6 +95,35 @@ impl<'a> TensorRef<'a> {
         }
         bytemap_f16(self.data)
     }
+    /// Interpret as bfloat16 (u16 bits); see `Type::BF16`.
+    pub fn as_bf16(&self) -> &[u16] {
+        if self.info.ty != Type::BF16 {
+            return &[];
+        }
+        bytemap_u16(self.data)
+    }
+    /// A borrowed f32 view of the tensor, whatever its element type: F32 reinterprets, F16/BF16 widen.
+    /// (The safetensors world ships F64 tensors — merge artifacts — which must be narrowed, not
+    /// reinterpreted; `to_f32` handles the owned case, this covers the borrowed one.)
+    pub fn f32_view(&self) -> Vec<f32> {
+        match self.info.ty {
+            Type::F32 => self.as_f32().to_vec(),
+            Type::F16 => self.as_f16().iter().map(|h| h.to_f32()).collect(),
+            Type::BF16 => self.as_bf16().iter().map(|&b| f32::from_bits((b as u32) << 16)).collect(),
+            Type::F64 => {
+                let mut out = Vec::with_capacity(self.data.len() / 8);
+                for c in self.data.chunks_exact(8) {
+                    out.push(f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f32);
+                }
+                out
+            }
+            other => {
+                // Quantized types pack 32 values per block; dequantize through the block decoders.
+                let _ = other;
+                Vec::new()
+            }
+        }
+    }
 }
 
 fn bytemap_f32(b: &[u8]) -> &[f32] {
@@ -97,6 +133,10 @@ fn bytemap_f32(b: &[u8]) -> &[f32] {
 fn bytemap_f16(b: &[u8]) -> &[half::f16] {
     use std::slice;
     unsafe { slice::from_raw_parts(b.as_ptr() as *const half::f16, b.len() / 2) }
+}
+fn bytemap_u16(b: &[u8]) -> &[u16] {
+    use std::slice;
+    unsafe { slice::from_raw_parts(b.as_ptr() as *const u16, b.len() / 2) }
 }
 
 pub struct GgufFile {

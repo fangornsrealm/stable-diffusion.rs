@@ -88,7 +88,7 @@ pub struct DefaultsConfig {
     pub h: u32,
     /// Default scheduler name.
     pub schedule: String,
-    /// Default backend: l0 / vulkan / cpu.
+    /// Default backend: l0 / vulkan / cuda / cpu.
     pub backend: String,
     /// Default seed (-1/0 = random per job).
     pub seed: i64,

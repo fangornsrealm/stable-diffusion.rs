@@ -12,7 +12,8 @@ prompt -> CLIP BPE tokenizer -> CLIP text encoder (12 layers)
        -> VAE decode -> RGB -> PNG/JPG
 ```
 
-Backends: `--backend l0` (Level Zero on the Arc) or `--backend cpu`.
+Backends: `--backend l0` (Level Zero on the Arc), `--backend vulkan` (ash), `--backend cuda`
+(NVIDIA, via cudarc + NVRTC) or `--backend cpu`.
 
 ## Layout
 
@@ -20,10 +21,17 @@ Backends: `--backend l0` (Level Zero on the Arc) or `--backend cpu`.
   align field in this dialect).
 - `src/model_io.rs` — weight loading + Q4_0/Q8_0 dequantization. Embedding tables are stored
   `(dim, vocab)` and must NOT be transposed (that was the source of the multi-hour hangs).
-- `src/ops.rs` — `Engine` trait (gemm/gelu/silu/norm/attention) with `CpuEngine` (rayon) and
-  `L0Engine` (Level Zero). The L0 engine falls back to CPU when the loader wedges the device.
+- `src/ops.rs` — `Engine` trait (gemm/gelu/silu/norm/attention) with `CpuEngine` (rayon),
+  `L0Engine` (Level Zero), `VulkanEngine` (ash) and `CudaEngine` (NVIDIA). The GPU engines fall back
+  to CPU when the device wedges.
 - `src/l0/` — Level Zero FFI (`ffi.rs`, adapted from rustingstrata) + tensor engine (`mod.rs`) +
   OpenCL kernels (`ocl/sd.cl`, compiled by `tools/gen_l0.sh` with `ocloc -device bmg-g31`).
+- `src/cuda/` — CUDA backend adapted from rustingstrata-intel's `src/cuda/`: `mod.rs` (cudarc
+  driver context, one stream, cubin disk cache), `nvrtc.rs` (NVRTC loaded by name with libloading —
+  the pip `nvidia-cuda-nvrtc` wheels are found too), `kernels.cu` (the diffusion ops, numerics
+  mirrored 1:1 with the L0/Vulkan kernels). The arch is read from the driver, so one binary runs on
+  any sm_70+ card; the first run compiles the cubin with NVRTC (cached under `~/.cache/sdrsc/`).
+  Check: `cargo run --example cuda_ops_check`.
 - `src/text_encoder.rs`, `src/unet.rs`, `src/vae.rs` — the model components.
 - `src/tokenizer.rs` — CLIP BPE tokenizer (merge-queue BPE, O(n log n)).
 - `src/scheduler.rs` — DDPM linear-beta schedule.

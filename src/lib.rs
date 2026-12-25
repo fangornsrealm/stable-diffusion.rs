@@ -1,11 +1,12 @@
 //! sdrsc — a pure-Rust stable-diffusion.cpp equivalent for Intel Arc (Battlemage) via Level Zero.
 //!
 //! Pipeline: prompt -> CLIP text encoder -> UNet denoise (DDIM) -> VAE decode -> PNG/JPG.
-//! Backends: `l0` (Level Zero on the Arc, default) and `cpu`.
+//! Backends: `l0` (Level Zero on the Arc, default), `vulkan` (ash), `cuda` (NVIDIA, via cudarc) and `cpu`.
 
 pub mod args;
 pub mod gguf;
 pub mod model_io;
+pub mod safetensors;
 pub mod ops;
 pub mod scheduler;
 pub mod text_encoder;
@@ -16,6 +17,7 @@ pub mod tensor;
 pub mod generator;
 pub mod l0;
 pub mod vulkan;
+pub mod cuda;
 
 #[cfg(feature = "webui")]
 pub mod webui;
@@ -38,11 +40,12 @@ pub fn generate_from_args<F: FnMut(String)>(
     let t0 = Instant::now();
 
     say(format!("sdrsc: loading model {}", args.model.display()));
-    let file = gguf::GgufFile::open(&args.model)
+    let file = model_io::ModelFile::open(&args.model)
         .with_context(|| format!("open {}", args.model.display()))?;
+    let ntensors = file.tensor_names().count();
     say(format!(
         "sdrsc: {} tensors, header in {:.2?}",
-        file.tensors.len(),
+        ntensors,
         t0.elapsed()
     ));
 

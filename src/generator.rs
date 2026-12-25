@@ -2,7 +2,7 @@
 
 use rayon::prelude::*;
 use crate::args::Args;
-use crate::gguf::GgufFile;
+use crate::model_io::ModelFile;
 use crate::model_io::RunContext;
 use crate::ops::Act;
 use crate::scheduler;
@@ -19,7 +19,7 @@ pub struct Generator {
 }
 
 impl Generator {
-    pub fn new(file: &GgufFile, ctx: &RunContext) -> Result<Self> {
+    pub fn new(file: &crate::model_io::ModelFile, ctx: &RunContext) -> Result<Self> {
         let unet = Unet::load(file, ctx)?;
         let vae = VaeDecoder::load(file)?;
         Ok(Generator { unet, vae })

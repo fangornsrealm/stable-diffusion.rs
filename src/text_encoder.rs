@@ -2,7 +2,7 @@
 //! token+position embedding, 12 (or 24) transformer layers of (LN -> self-attn -> residual,
 //! LN -> MLP -> residual), final layer norm. The engine is whatever `RunContext` holds.
 
-use crate::gguf::GgufFile;
+use crate::model_io::ModelFile;
 use crate::model_io::{RunContext, load_weight, to_f32};
 use crate::ops::{Act, Weight};
 use crate::tensor::Embeddings;
@@ -50,15 +50,15 @@ fn ln(x: &mut Act, w: &[f32], b: &[f32], eps: f32) {
     }
 }
 
-fn w_b(file: &GgufFile, base: &str) -> Result<(Weight, Vec<f32>)> {
+fn w_b(file: &crate::model_io::ModelFile, base: &str) -> Result<(Weight, Vec<f32>)> {
     Ok((load_weight(file, &format!("{base}.weight"))?, to_f32(&file.require(&format!("{base}.bias"))?)?))
 }
 
 impl TextEncoder {
-    pub fn load(file: &GgufFile) -> Result<Self> {
+    pub fn load(file: &crate::model_io::ModelFile) -> Result<Self> {
         let prefix = "cond_stage_model.transformer.text_model";
         let mut nlayers = 0usize;
-        for name in file.tensors.keys() {
+        for name in file.tensor_names() {
             if let Some(rest) = name.strip_prefix(&format!("{prefix}.encoder.layers.")) {
                 if let Some(dot) = rest.find('.') {
                     if let Ok(n) = rest[..dot].parse::<usize>() {
@@ -71,11 +71,18 @@ impl TextEncoder {
         // Embedding tables are (vocab, dim) — NEVER transpose them (load_weight would produce a
         // dims-product-sized garbage vector; that was the multi-hour hang).
         let token_t = file.require(&format!("{prefix}.embeddings.token_embedding.weight"))?;
-        // The table is stored (dim, vocab); transpose to (vocab, dim) so token rows are contiguous.
+        // The GGUF stores the table (dim, vocab) (transposed); safetensors stores the torch layout
+        // (vocab, dim). Normalize to (vocab, dim) so token rows are contiguous either way — the
+        // GGUF layout gets the manual transpose, the safetensors layout is used as-is.
+        let (d_stored, v_stored) = match token_t.info.dims.len() {
+            2 => (token_t.info.dims[0] as usize, token_t.info.dims[1] as usize),
+            _ => (1, token_t.data.len()),
+        };
+        let gguf_layout = matches!(file, crate::model_io::ModelFile::Gguf(_));
         let token_emb = {
-            let d = token_t.info.dims[0] as usize;
-            let v = token_t.info.dims[1] as usize;
             let raw = to_f32(&token_t)?;
+            let (d, v) = if gguf_layout { (d_stored, v_stored) } else { (v_stored, d_stored) };
+            // (d, v) -> (v, d): t[vi * d + di] = raw[di * v + vi]
             let mut t = vec![0.0f32; v * d];
             for vi in 0..v {
                 for di in 0..d {
@@ -84,10 +91,11 @@ impl TextEncoder {
             }
             t
         };
-        // The embedding table is stored (dim, vocab) — dims[0] is the model dim (1024), dims[1] the
-        // vocab (49408). Reading dims[1] as the dim made every downstream shape explode (the hang).
+        // The embedding table is (vocab, dim) after the normalization above; the model dim is the
+        // second axis. Reading the first axis as the dim made every downstream shape explode (the hang).
         let dim = match token_t.info.dims.len() {
-            2 => token_t.info.dims[0] as usize,
+            2 if gguf_layout => token_t.info.dims[0] as usize,
+            2 => token_t.info.dims[1] as usize,
             _ => token_emb.len(),
         };
         let pos_emb = if file.has(&format!("{prefix}.embeddings.position_embedding.weight")) {
@@ -126,7 +134,7 @@ impl TextEncoder {
             let n_head = if dim % 16 == 0 { dim / 64 } else { 1 };
             layers.push(Layer {
                 ln1: np(file, &format!("{p}.layer_norm1"))?,
-                qkv: (Weight { rows: 3 * dim, cols: dim, data: qkv }, qkvb),
+                qkv: (Weight { rows: 3 * dim, cols: dim, data: qkv, id: 0 }, qkvb),
                 out: (o_w, o_b),
                 ln2: np(file, &format!("{p}.layer_norm2"))?,
                 fc1: w_b(file, &format!("{p}.mlp.fc1"))?,
@@ -246,7 +254,7 @@ impl TextEncoder {
     }
 }
 
-fn np(file: &GgufFile, base: &str) -> Result<(Vec<f32>, Vec<f32>)> {
+fn np(file: &crate::model_io::ModelFile, base: &str) -> Result<(Vec<f32>, Vec<f32>)> {
     Ok((
         to_f32(&file.require(&format!("{base}.weight"))?)?,
         to_f32(&file.require(&format!("{base}.bias"))?)?,

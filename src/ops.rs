@@ -41,16 +41,21 @@ impl Act {
 }
 
 /// A weight tensor: rows x cols f32, stored row-major. Quantized GGUF weights are dequantized on load.
+///
+/// The `id` is the weight's identity (its address in the model's weight list): the CUDA engine keeps
+/// the device copy of each id resident, so a gemm uploads its weight matrix once per model, not once
+/// per call. Clones share the id (they are the same weight); a re-allocated Weight gets a new one.
 #[derive(Debug, Clone)]
 pub struct Weight {
     pub rows: usize,
     pub cols: usize,
     pub data: Vec<f32>,
+    pub id: usize,
 }
 
 impl Weight {
     pub fn zeros(rows: usize, cols: usize) -> Self {
-        Weight { rows, cols, data: vec![0.0; rows * cols] }
+        Weight { rows, cols, data: vec![0.0; rows * cols], id: 0 }
     }
 }
 
@@ -252,6 +257,10 @@ impl Engine for L0Engine {
     }
 
     fn gemm(&self, x: &Act, w: &Weight, bias: Option<&Act>, out: &mut Act) {
+        if std::env::var_os("SDRSC_CUDA_DEBUG").is_some() {
+            eprintln!("sdrsc: CudaEngine::gemm x.dims={:?} x.len={} w.rows={} w.cols={} w.len={} bias={}",
+                x.dims, x.len(), w.rows, w.cols, w.data.len(), bias.map(|b| b.len()).unwrap_or(0));
+        }
         if self.is_wedged() {
             return CpuEngine.gemm(x, w, bias, out);
         }
@@ -323,6 +332,179 @@ impl Engine for L0Engine {
         let res = self.run1("attn", &[&q.data, &k.data, &v.data],
                             &[nhq as u64, nhk as u64, nq as u64, nk as u64, hd as u64, scale.to_bits() as u64],
                             out.data.len(), b * nq);
+        if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.attention(q, k, v, out); }
+    }
+}
+
+// ---------------- CUDA engine ----------------
+
+/// The NVIDIA CUDA backend: the same ops as the L0/Vulkan engines, run as CUDA kernels
+/// (src/cuda/kernels.cu) through cudarc on a dynamically loaded libcuda. Same wedged -> CPU fallback
+/// contract as the other GPU engines: the first failed launch routes every later op through the CPU
+/// engine for the rest of the run.
+pub struct CudaEngine {
+    cu: crate::cuda::Cuda,
+    wedged: std::sync::atomic::AtomicBool,
+    /// Resident device copies of the weight matrices, by `Weight::id`. The gemm path uploads each
+    /// weight once and keeps it on the card; without this every gemm paid a full weight upload (the
+    /// 49408x768 text-encoder matrix is 151 MB per call — minutes per image).
+    weights: std::sync::Mutex<std::collections::HashMap<usize, cudarc::driver::CudaSlice<f32>>>,
+}
+
+impl CudaEngine {
+    pub fn new(device: usize) -> Result<Self> {
+        let cu = crate::cuda::Cuda::new(device)?;
+        Ok(CudaEngine {
+            cu,
+            wedged: std::sync::atomic::AtomicBool::new(false),
+            weights: std::sync::Mutex::new(std::collections::HashMap::new()),
+        })
+    }
+    /// Wrap an already-built CUDA context (used by the parity-check example).
+    pub fn from_cuda(cu: crate::cuda::Cuda) -> Self {
+        CudaEngine {
+            cu,
+            wedged: std::sync::atomic::AtomicBool::new(false),
+            weights: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// The resident device copy of `w`, uploading it on first use. Keyed by the weight's identity
+    /// (`Weight::id`); the host `data` stays the source of truth for the CPU fallback.
+    fn weight_buf(&self, w: &Weight) -> Option<cudarc::driver::CudaSlice<f32>> {
+        {
+            let cache = self.weights.lock().unwrap();
+            if let Some(b) = cache.get(&w.id) {
+                return Some(b.clone());
+            }
+        }
+        match self.cu.upload_f32(&w.data) {
+            Ok(b) => {
+                self.weights.lock().unwrap().insert(w.id, b.clone());
+                Some(b)
+            }
+            Err(_) => None,
+        }
+    }
+
+    fn is_wedged(&self) -> bool {
+        self.wedged.load(std::sync::atomic::Ordering::Relaxed) || self.cu.is_wedged()
+    }
+
+    fn set_wedged(&self) {
+        self.wedged.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.cu.mark_wedged();
+        eprintln!("sdrsc: CUDA error — falling back to CPU for the rest of the run");
+    }
+
+    /// Upload inputs, run one kernel, copy the result out — the mirror of L0Engine::run1 / VulkanEngine::run1.
+    fn run1(&self, name: &'static str, ins: &[&[f32]], scalars: &[u64], out_len: usize, groups: u32) -> Vec<f32> {
+        match self.cu.run1(name, ins, scalars, out_len, groups, 256) {
+            Ok(out) => out,
+            Err(e) => {
+                if std::env::var_os("SDRSC_CUDA_DEBUG").is_some() {
+                    eprintln!("sdrsc: cuda {name} failed: {e:?}");
+                }
+                self.set_wedged();
+                Vec::new()
+            }
+        }
+    }
+}
+
+impl Engine for CudaEngine {
+    fn name(&self) -> &str {
+        if self.is_wedged() { "cpu (cuda wedged)" } else { /* name lives behind an Arc; keep it short */ "cuda" }
+    }
+
+    fn gemm(&self, x: &Act, w: &Weight, bias: Option<&Act>, out: &mut Act) {
+        if self.is_wedged() {
+            return CpuEngine.gemm(x, w, bias, out);
+        }
+        let (m, _k, n) = (x.dims[x.dims.len() - 2], x.dims[x.dims.len() - 1], w.rows);
+        // The weight matrix is resident on the device (uploaded once per Weight::id); only the
+        // activation and the bias are staged per call.
+        let w_buf = match self.weight_buf(w) {
+            Some(b) => b,
+            None => {
+                self.set_wedged();
+                return CpuEngine.gemm(x, w, bias, out);
+            }
+        };
+        let bias_data: Vec<f32> = match bias {
+            Some(b) => b.data.clone(),
+            None => vec![0.0],
+        };
+        let has_bias = if bias.is_some() { 1 } else { 0 };
+        let res = match self.cu.run1_with_bufs("gemm", &[&x.data, &bias_data], Some(&w_buf),
+                                           &[m as u64, n as u64, x.dims[x.dims.len() - 1] as u64, has_bias],
+                                           out.data.len(), ceil_div(m, 8) as u32, 256) {
+            Ok(r) => r,
+            Err(_) => {
+                self.set_wedged();
+                return CpuEngine.gemm(x, w, bias, out);
+            }
+        };
+        if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.gemm(x, w, bias, out); }
+    }
+
+    fn gelu(&self, x: &Act, out: &mut Act) {
+        if self.is_wedged() {
+            return CpuEngine.gelu(x, out);
+        }
+        let res = self.run1("gelu", &[&x.data], &[out.data.len() as u64], out.data.len(), ceil_div(out.data.len(), 256) as u32);
+        if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.gelu(x, out); }
+    }
+
+    fn silu(&self, x: &Act, out: &mut Act) {
+        if self.is_wedged() {
+            return CpuEngine.silu(x, out);
+        }
+        let res = self.run1("silu_k", &[&x.data], &[out.data.len() as u64], out.data.len(), ceil_div(out.data.len(), 256) as u32);
+        if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.silu(x, out); }
+    }
+
+    fn silu_mul(&self, a: &Act, b: &Act, out: &mut Act) {
+        if self.is_wedged() {
+            return CpuEngine.silu_mul(a, b, out);
+        }
+        let res = self.run1("silu_mul_k", &[&a.data, &b.data], &[out.data.len() as u64],
+                            out.data.len(), ceil_div(out.data.len(), 256) as u32);
+        if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.silu_mul(a, b, out); }
+    }
+
+    fn norm_rows(&self, x: &Act, eps: f32, out: &mut Act) {
+        if self.is_wedged() {
+            return CpuEngine.norm_rows(x, eps, out);
+        }
+        let cols = *x.dims.last().unwrap();
+        let rows = x.len() / cols;
+        let res = self.run1("norm_rows", &[&x.data],
+                            &[rows as u64, cols as u64, eps.to_bits() as u64],
+                            out.data.len(), rows as u32);
+        if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.norm_rows(x, eps, out); }
+    }
+
+    fn lincomb(&self, a: f32, x: &Act, b: f32, z: &Act, out: &mut Act) {
+        if self.is_wedged() {
+            return CpuEngine.lincomb(a, x, b, z, out);
+        }
+        let res = self.run1("lincomb", &[&x.data, &z.data],
+                            &[out.data.len() as u64, a.to_bits() as u64, b.to_bits() as u64],
+                            out.data.len(), ceil_div(out.data.len(), 256) as u32);
+        if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.lincomb(a, x, b, z, out); }
+    }
+
+    fn attention(&self, q: &Act, k: &Act, v: &Act, out: &mut Act) {
+        if self.is_wedged() {
+            return CpuEngine.attention(q, k, v, out);
+        }
+        let (b, nhq, nq, hd) = (q.dims[0], q.dims[1], q.dims[2], q.dims[3]);
+        let (nhk, nk) = (k.dims[1], k.dims[2]);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let res = self.run1("attn", &[&q.data, &k.data, &v.data],
+                            &[nhq as u64, nhk as u64, nq as u64, nk as u64, hd as u64, scale.to_bits() as u64],
+                            out.data.len(), (b * nq) as u32);
         if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.attention(q, k, v, out); }
     }
 }

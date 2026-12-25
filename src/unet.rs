@@ -12,7 +12,7 @@
 //! Conv weights are HF-style (kh, kw, in_c, out_c); the loader collapses trailing dims, so a conv weight
 //! arrives as (kh*kw*in_c, out_c) row-major — we transpose to (out_c, in_c*k*k) for the GEMM.
 
-use crate::gguf::GgufFile;
+use crate::model_io::ModelFile;
 use crate::model_io::{RunContext, load_weight, to_f32};
 use crate::ops::{Act, Engine, Weight};
 use anyhow::{Result, bail, ensure};
@@ -31,30 +31,44 @@ pub struct Conv2d {
 
 impl Conv2d {
     /// Build from GGUF tensors named `{base}.weight` (kh, kw, in_c, out_c) and `{base}.bias` (out_c).
-    pub fn from_gguf(file: &GgufFile, base: &str, stride: usize) -> Result<Self> {
+    pub fn from_gguf(file: &crate::model_io::ModelFile, base: &str, stride: usize) -> Result<Self> {
         let wt = file.require(&format!("{base}.weight"))?;
         let dims = &wt.info.dims;
         ensure!(dims.len() == 4, "conv {base}: expected 4 dims, got {dims:?}");
-        let (kh, kw, in_c, out_c) = (dims[0] as usize, dims[1] as usize, dims[2] as usize, dims[3] as usize);
+        // The two formats store the 4D conv weight in opposite orders: the GGUF (kh, kw, in_c,
+        // out_c) — transposed relative to torch — and safetensors the torch layout (out_c, in_c,
+        // kh, kw). The engine wants (out_c, in_c*k*k) row-major; the GGUF layout gets the element
+        // permutation below, the torch layout is already (out_c, in_c*k*k) row-major.
+        let gguf = matches!(file, crate::model_io::ModelFile::Gguf(_));
+        let (kh, kw, in_c, out_c) = if gguf {
+            (dims[0] as usize, dims[1] as usize, dims[2] as usize, dims[3] as usize)
+        } else {
+            (dims[2] as usize, dims[3] as usize, dims[1] as usize, dims[0] as usize)
+        };
         ensure!(kh == kw, "conv {base}: non-square kernel");
         let data = to_f32(&wt)?;
-        // data is (kh*kw*in_c, out_c) row-major; transpose to (out_c, in_c*k*k).
         let k2 = kh * kw;
-        let mut w = vec![0.0f32; out_c * in_c * k2];
-        for oc in 0..out_c {
-            for ic in 0..in_c {
-                for kk in 0..k2 {
-                    // element (row = kk*in_c + ic, col = oc)
-                    w[oc * in_c * k2 + ic * k2 + kk] = data[(kk * in_c + ic) * out_c + oc];
+        let w = if gguf {
+            // data is (kh*kw*in_c, out_c) row-major; transpose to (out_c, in_c*k*k).
+            let mut w = vec![0.0f32; out_c * in_c * k2];
+            for oc in 0..out_c {
+                for ic in 0..in_c {
+                    for kk in 0..k2 {
+                        // element (row = kk*in_c + ic, col = oc)
+                        w[oc * in_c * k2 + ic * k2 + kk] = data[(kk * in_c + ic) * out_c + oc];
+                    }
                 }
             }
-        }
+            w
+        } else {
+            data
+        };
         let b = if file.has(&format!("{base}.bias")) {
             to_f32(&file.require(&format!("{base}.bias"))?)?
         } else {
             vec![0.0; out_c]
         };
-        Ok(Conv2d { w: Weight { rows: out_c, cols: in_c * k2, data: w }, b, in_c, out_c, k: kh, stride })
+        Ok(Conv2d { w: Weight { rows: out_c, cols: in_c * k2, data: w, id: 0 }, b, in_c, out_c, k: kh, stride })
     }
 
     /// Forward: x (B, in_c, H, W) -> out (B, out_c, H', W'). Bias folded host-side.
@@ -183,7 +197,7 @@ pub struct ResBlock {
 }
 
 impl ResBlock {
-    pub fn from_gguf(file: &GgufFile, base: &str) -> Result<Self> {
+    pub fn from_gguf(file: &crate::model_io::ModelFile, base: &str) -> Result<Self> {
         let gn1 = norm_params(file, base, "in_layers.0")?;
         let conv1 = Conv2d::from_gguf(file, &format!("{base}.in_layers.2"), 1)?;
         let emb = if file.has(&format!("{base}.emb_layers.1.weight")) {
@@ -261,7 +275,7 @@ impl ResBlock {
     }
 }
 
-fn norm_params(file: &GgufFile, base: &str, norm: &str) -> Result<(Vec<f32>, Vec<f32>)> {
+fn norm_params(file: &crate::model_io::ModelFile, base: &str, norm: &str) -> Result<(Vec<f32>, Vec<f32>)> {
     let w = to_f32(&file.require(&format!("{base}.{norm}.weight"))?)?;
     let b = to_f32(&file.require(&format!("{base}.{norm}.bias"))?)?;
     Ok((w, b))
@@ -274,7 +288,7 @@ pub struct Linear {
 }
 
 impl Linear {
-    pub fn from_gguf(file: &GgufFile, base: &str) -> Result<Self> {
+    pub fn from_gguf(file: &crate::model_io::ModelFile, base: &str) -> Result<Self> {
         let b = if file.has(&format!("{base}.bias")) {
             to_f32(&file.require(&format!("{base}.bias"))?)?
         } else {
@@ -325,7 +339,7 @@ pub struct FeedForward {
 }
 
 impl CrossAttention {
-    pub fn from_gguf(file: &GgufFile, base: &str, n_head: usize, d_head: usize) -> Result<Self> {
+    pub fn from_gguf(file: &crate::model_io::ModelFile, base: &str, n_head: usize, d_head: usize) -> Result<Self> {
         Ok(CrossAttention {
             to_q: Linear::from_gguf(file, &format!("{base}.to_q"))?,
             to_k: Linear::from_gguf(file, &format!("{base}.to_k"))?,
@@ -364,7 +378,7 @@ impl CrossAttention {
 }
 
 impl FeedForward {
-    pub fn from_gguf(file: &GgufFile, base: &str) -> Result<Self> {
+    pub fn from_gguf(file: &crate::model_io::ModelFile, base: &str) -> Result<Self> {
         Ok(FeedForward {
             net0: Linear::from_gguf(file, &format!("{base}.net.0.proj"))?,
             net2: Linear::from_gguf(file, &format!("{base}.net.2"))?,
@@ -379,7 +393,7 @@ impl FeedForward {
 }
 
 impl SpatialTransformer {
-    pub fn from_gguf(file: &GgufFile, base: &str, _n_head: usize, _d_head: usize, depth: usize) -> Result<Self> {
+    pub fn from_gguf(file: &crate::model_io::ModelFile, base: &str, _n_head: usize, _d_head: usize, depth: usize) -> Result<Self> {
         let gn = norm_params(file, base, "norm")?;
         let proj_in = Conv2d::from_gguf(file, &format!("{base}.proj_in"), 1)?;
         let mut blocks = Vec::with_capacity(depth);
@@ -477,7 +491,7 @@ pub struct UpSample {
 }
 
 impl UpSample {
-    pub fn from_gguf(file: &GgufFile, base: &str) -> Result<Self> {
+    pub fn from_gguf(file: &crate::model_io::ModelFile, base: &str) -> Result<Self> {
         Ok(UpSample { conv: Conv2d::from_gguf(file, base, 1)? })
     }
     pub fn forward(&self, eng: &dyn Engine, x: &Act, out: &mut Act) {
@@ -527,7 +541,7 @@ pub enum OutputBlock {
 }
 
 impl Unet {
-    pub fn load(file: &GgufFile, _ctx: &RunContext) -> Result<Self> {
+    pub fn load(file: &crate::model_io::ModelFile, _ctx: &RunContext) -> Result<Self> {
         let _t = std::time::Instant::now();
         // time embedding
         let time_embed = (
@@ -540,7 +554,7 @@ impl Unet {
         let mut input_indices: Vec<usize> = Vec::new();
         {
             let mut seen: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
-            for name in file.tensors.keys() {
+            for name in file.tensor_names() {
                 if let Some(rest) = name.strip_prefix("model.diffusion_model.input_blocks.") {
                     if let Some(dot) = rest.find('.') {
                         if let Ok(n) = rest[..dot].parse::<usize>() {
@@ -612,7 +626,7 @@ impl Unet {
         // single pass (the naive per-level rescan was O(n^2) over all tensor names).
         let mut output_levels: Vec<usize> = Vec::new();
         let mut level_js: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
-        for name in file.tensors.keys() {
+        for name in file.tensor_names() {
             if let Some(rest) = name.strip_prefix("model.diffusion_model.output_blocks.") {
                 if let Some(dot) = rest.find('.') {
                     if let Ok(n) = rest[..dot].parse::<usize>() {

@@ -3,7 +3,7 @@
 //!
 //! The decoder consumes 4-channel latents (B, 4, H/8, W/8) and produces (B, 3, H, W) in [0, 1].
 
-use crate::gguf::GgufFile;
+use crate::model_io::ModelFile;
 use crate::model_io::to_f32;
 use crate::ops::{Act, Engine};
 use crate::unet::Conv2d;
@@ -65,7 +65,7 @@ struct Resnet {
 }
 
 impl Resnet {
-    fn load(file: &GgufFile, base: &str) -> Result<Self> {
+    fn load(file: &crate::model_io::ModelFile, base: &str) -> Result<Self> {
         Ok(Resnet {
             gn1: np(file, base, "norm1")?,
             conv1: Conv2d::from_gguf(file, &format!("{base}.conv1"), 1)?,
@@ -102,7 +102,7 @@ impl Resnet {
     }
 }
 
-fn np(file: &GgufFile, base: &str, norm: &str) -> Result<(Vec<f32>, Vec<f32>)> {
+fn np(file: &crate::model_io::ModelFile, base: &str, norm: &str) -> Result<(Vec<f32>, Vec<f32>)> {
     Ok((
         to_f32(&file.require(&format!("{base}.{norm}.weight"))?)?,
         to_f32(&file.require(&format!("{base}.{norm}.bias"))?)?,
@@ -119,7 +119,7 @@ struct Attn1 {
 }
 
 impl Attn1 {
-    fn load(file: &GgufFile, base: &str) -> Result<Self> {
+    fn load(file: &crate::model_io::ModelFile, base: &str) -> Result<Self> {
         Ok(Attn1 {
             q: Conv2d::from_gguf(file, &format!("{base}.q"), 1)?,
             k: Conv2d::from_gguf(file, &format!("{base}.k"), 1)?,
@@ -161,7 +161,7 @@ pub struct VaeDecoder {
 }
 
 impl VaeDecoder {
-    pub fn load(file: &GgufFile) -> Result<Self> {
+    pub fn load(file: &crate::model_io::ModelFile) -> Result<Self> {
         ensure!(file.has("first_stage_model.decoder.conv_in.weight"), "no VAE decoder in the model");
         let conv_in = Conv2d::from_gguf(file, "first_stage_model.decoder.conv_in", 1)?;
         let mut mid_resnets = Vec::new();

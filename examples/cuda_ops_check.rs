@@ -1,0 +1,90 @@
+//! CUDA backend numerics check: every Engine op on the CUDA backend vs the CPU engine.
+//! Run: cargo run --example cuda_ops_check --features cuda-rtc  (or any build; NVRTC is probed by name)
+
+use sdrsc_lib::ops::{Act, CpuEngine, Engine, Weight};
+
+/// Each op as a pair of boxed closures: (cpu, cuda).
+type OpFn = (Box<dyn Fn(&Act, &mut Act)>, Box<dyn Fn(&Act, &mut Act)>);
+
+fn main() -> anyhow::Result<()> {
+    let cu = sdrsc_lib::cuda::Cuda::new(0)?;
+    let eng = sdrsc_lib::ops::CudaEngine::from_cuda(cu);
+    let cpu = CpuEngine;
+    println!("cuda engine: {}", eng.name());
+
+    // ---- gemm: (m,k) @ (n,k)^T + bias ----
+    let (m, k, n) = (37usize, 64usize, 101usize);
+    let x = Act::from(&[1, m, k], (0..m * k).map(|i| ((i * 37) % 251) as f32 / 128.0 - 1.0).collect());
+    let w = Weight { rows: n, cols: k, data: (0..n * k).map(|i| ((i * 91) % 199) as f32 / 64.0 - 1.0).collect() };
+    let bias = Act::from(&[1, n], (0..n).map(|i| (i % 17) as f32 / 8.0).collect());
+    let mut o1 = Act::zeros(&[1, m, n]);
+    let mut o2 = Act::zeros(&[1, m, n]);
+    cpu.gemm(&x, &w, Some(&bias), &mut o1);
+    eng.gemm(&x, &w, Some(&bias), &mut o2);
+    let err = o1.data.iter().zip(o2.data.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    println!("gemm max abs err: {err:.3e}");
+    assert!(err < 1e-3, "gemm mismatch");
+
+    // ---- gelu / silu / silu_mul / lincomb ----
+    let n_elem = 4096usize;
+    let xs = Act::from(&[n_elem], (0..n_elem).map(|i| (i as f32 / 500.0).sin() * 3.0).collect());
+    let zs = Act::from(&[n_elem], (0..n_elem).map(|i| (i as f32 / 700.0).cos() * 2.0).collect());
+    // ---- elementwise ops: gelu / silu / lincomb ----
+    {
+        let mut c = Act::zeros(&[n_elem]);
+        let mut g = Act::zeros(&[n_elem]);
+        cpu.gelu(&xs, &mut c);
+        eng.gelu(&xs, &mut g);
+        let err = c.data.iter().zip(g.data.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        println!("gelu max abs err: {err:.3e}");
+        assert!(err < 1e-4, "gelu mismatch");
+        let mut c = Act::zeros(&[n_elem]);
+        let mut g = Act::zeros(&[n_elem]);
+        cpu.silu(&xs, &mut c);
+        eng.silu(&xs, &mut g);
+        let err = c.data.iter().zip(g.data.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        println!("silu max abs err: {err:.3e}");
+        assert!(err < 1e-4, "silu mismatch");
+    }
+    {
+        let mut c = Act::zeros(&[n_elem]);
+        let mut g = Act::zeros(&[n_elem]);
+        cpu.silu_mul(&xs, &zs, &mut c);
+        eng.silu_mul(&xs, &zs, &mut g);
+        let err = c.data.iter().zip(g.data.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        println!("silu_mul max abs err: {err:.3e}");
+        assert!(err < 1e-4, "silu_mul mismatch");
+    }
+
+    // ---- norm_rows ----
+    {
+        let (rows, cols) = (16usize, 512usize);
+        let eps = 1e-5f32;
+        let x = Act::from(&[rows, cols], (0..rows * cols).map(|i| ((i * 13) % 211) as f32 / 64.0 - 1.0).collect());
+        let mut c = Act::zeros(&[rows, cols]);
+        let mut g = Act::zeros(&[rows, cols]);
+        cpu.norm_rows(&x, eps, &mut c);
+        eng.norm_rows(&x, eps, &mut g);
+        let err = c.data.iter().zip(g.data.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        println!("norm_rows max abs err: {err:.3e}");
+        assert!(err < 1e-5, "norm_rows mismatch");
+    }
+
+    // ---- attention: (b, nhq, nq, hd) vs (b, nhk, nk, hd), GQA + non-causal softmax ----
+    for (nhq, nhk, nq, nk, hd) in [(8usize, 8usize, 16usize, 16usize, 64usize), (8, 2, 20, 20, 40), (1, 1, 5, 7, 32)] {
+        let b = 1usize;
+        let q = Act::from(&[b, nhq, nq, hd], (0..b * nhq * nq * hd).map(|i| ((i * 31) % 251) as f32 / 128.0 - 1.0).collect());
+        let k = Act::from(&[b, nhk, nk, hd], (0..b * nhk * nk * hd).map(|i| ((i * 57) % 199) as f32 / 64.0 - 1.0).collect());
+        let v = Act::from(&[b, nhk, nk, hd], (0..b * nhk * nk * hd).map(|i| ((i * 97) % 193) as f32 / 64.0 - 1.0).collect());
+        let mut c = Act::zeros(&[b, nhq, nq, hd]);
+        let mut g = Act::zeros(&[b, nhq, nq, hd]);
+        cpu.attention(&q, &k, &v, &mut c);
+        eng.attention(&q, &k, &v, &mut g);
+        let err = c.data.iter().zip(g.data.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        println!("attention ({nhq},{nhk},{nq},{nk},{hd}) max abs err: {err:.3e}");
+        assert!(err < 1e-4, "attention mismatch");
+    }
+
+    println!("all ops match the CPU engine");
+    Ok(())
+}

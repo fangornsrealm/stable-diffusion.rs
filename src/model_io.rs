@@ -3,14 +3,75 @@
 use crate::args::Args;
 use crate::gguf::{GgufFile, TensorRef, Type};
 use crate::ops::{CpuEngine, Engine, Weight};
+use crate::safetensors::SafetensorsFile;
 use anyhow::{Result, bail, ensure};
 use std::path::Path;
 
-/// Dequantize a GGUF tensor to f32.
+/// An open model file: GGUF (this project's native format) or safetensors (what the A1111/diffusers
+/// world ships). Both expose the same tensor interface, so the model code is format-agnostic; the
+/// checkpoint tensor names (`model.diffusion_model.*`, `cond_stage_model.transformer.*`,
+/// `first_stage_model.*`) are the raw diffusers keys in both formats.
+///
+/// Owned (not borrowed): `generate_from_args` opens one and passes `&ModelFile` down.
+pub enum ModelFile {
+    Gguf(GgufFile),
+    Safetensors(SafetensorsFile),
+}
+
+impl ModelFile {
+    /// Open by extension: `.safetensors` -> the safetensors reader, anything else -> the GGUF reader.
+    pub fn open(path: &Path) -> Result<Self> {
+        let is_st = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("safetensors"))
+            .unwrap_or(false);
+        if is_st {
+            Ok(ModelFile::Safetensors(SafetensorsFile::open(path)?))
+        } else {
+            Ok(ModelFile::Gguf(GgufFile::open(path)?))
+        }
+    }
+    pub fn get(&self, name: &str) -> Option<TensorRef<'_>> {
+        match self {
+            ModelFile::Gguf(g) => g.get(name),
+            ModelFile::Safetensors(s) => s.get(name),
+        }
+    }
+    pub fn require(&self, name: &str) -> Result<TensorRef<'_>> {
+        match self {
+            ModelFile::Gguf(g) => g.require(name),
+            ModelFile::Safetensors(s) => s.require(name),
+        }
+    }
+    pub fn has(&self, name: &str) -> bool {
+        match self {
+            ModelFile::Gguf(g) => g.has(name),
+            ModelFile::Safetensors(s) => s.has(name),
+        }
+    }
+    pub fn metadata_str(&self, key: &str) -> Option<&str> {
+        match self {
+            ModelFile::Gguf(g) => g.metadata_str(key),
+            ModelFile::Safetensors(s) => s.metadata_str(key),
+        }
+    }
+    /// Iterate the tensor names (the model code probes names; order is unspecified).
+    pub fn tensor_names(&self) -> Box<dyn Iterator<Item = &str> + '_> {
+        match self {
+            ModelFile::Gguf(g) => Box::new(g.tensors.keys().map(|s| s.as_str())),
+            ModelFile::Safetensors(s) => Box::new(s.tensor_names()),
+        }
+    }
+}
+
+/// Dequantize a GGUF/safetensors tensor to f32.
 pub fn to_f32(t: &TensorRef<'_>) -> Result<Vec<f32>> {
     match t.info.ty {
         Type::F32 => Ok(t.as_f32().to_vec()),
         Type::F16 => Ok(t.as_f16().iter().map(|h| h.to_f32()).collect()),
+        Type::BF16 => Ok(t.as_bf16().iter().map(|&b| bf16_to_f32(b)).collect()),
+        Type::F64 => Ok(t.f32_view()),
         Type::Q4_0 => Ok(dequant_q4_0(t.data)),
         Type::Q8_0 => Ok(dequant_q8_0(t.data)),
         Type::Q4_K | Type::Q5_K | Type::Q6_K => {
@@ -19,10 +80,19 @@ pub fn to_f32(t: &TensorRef<'_>) -> Result<Vec<f32>> {
     }
 }
 
+/// bfloat16 -> f32: the bits are the top half of the f32.
+pub fn bf16_to_f32(b: u16) -> f32 {
+    f32::from_bits((b as u32) << 16)
+}
+
 /// Load a weight WITHOUT the (in, out) -> (out, in) transpose. Use for embedding tables and any
 /// tensor whose "rows" are vocabulary items rather than output features (transposing those produces
 /// a dims-product-sized garbage vector — the source of the multi-hour hangs).
-pub fn load_weight_raw(file: &GgufFile, name: &str) -> Result<Weight> {
+/// Monotonic weight identity counter: every loaded Weight gets a unique id (the CUDA engine's
+/// resident-cache key). Weights are loaded once per run, so usize is plenty.
+static WEIGHT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+
+pub fn load_weight_raw(file: &ModelFile, name: &str) -> Result<Weight> {
     let t = file.require(name)?;
     let data = to_f32(&t)?;
     let (rows, cols) = match t.info.dims.len() {
@@ -34,53 +104,55 @@ pub fn load_weight_raw(file: &GgufFile, name: &str) -> Result<Weight> {
             (data.len() / cols, cols)
         }
     };
-    Ok(Weight { rows, cols, data })
+    Ok(Weight { rows, cols, data, id: WEIGHT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) })
 }
 
-pub fn load_weight(file: &GgufFile, name: &str) -> Result<Weight> {
+pub fn load_weight(file: &ModelFile, name: &str) -> Result<Weight> {
     let t = file.require(name)?;
     let data = to_f32(&t)?;
     if std::env::var_os("SDRSC_DEBUG_WEIGHTS").is_some() {
         eprintln!("sdrsc: weight {name}: dims {:?} et {:?} data.len {} ", t.info.dims, t.info.ty, data.len());
     }
+    let _ = &name;
+    if std::env::var_os("SDRSC_DEBUG_WEIGHTS").is_some() {
+        eprintln!("sdrsc: load_weight {name}: dims={:?} ty={:?} data.len={}", t.info.dims, t.info.ty, data.len());
+    }
+    // torch Linear stores (out, in); the engine's gemm wants (out, in) row-major. The GGUF this
+    // project was built against stores those tables pre-transposed (in, out), so the 2D case
+    // transposes; safetensors checkpoints store the torch layout and must NOT be transposed.
+    // Transposing is only correct when the dims agree with the data (dims[0] * dims[1] == len);
+    // the old code transposed every 2D tensor unconditionally, which for a torch-layout weight
+    // read `data.len() / dims[1]` rows — past the end of the weight (the 7.3G-element "OOM").
+    let transpose = t.info.dims.len() == 2
+        && (t.info.dims[0] as usize) * (t.info.dims[1] as usize) == data.len()
+        && !matches!(file, ModelFile::Safetensors(_));
     let (rows, cols) = match t.info.dims.len() {
         0 => (1, data.len()),
         1 => (1, data.len().max(1)),
-        2 => (t.info.dims[1] as usize, t.info.dims[0] as usize),
+        2 if transpose => (t.info.dims[1] as usize, t.info.dims[0] as usize),
+        2 => (t.info.dims[0] as usize, t.info.dims[1] as usize),
         _ => {
             let cols = *t.info.dims.last().unwrap() as usize;
             (data.len() / cols, cols)
         }
     };
-    // torch Linear stores (in, out); the engine's gemm wants (out, in) row-major -> transpose.
-    let data = if t.info.dims.len() == 2 {
+    let data = if transpose {
         let (din, dout) = (t.info.dims[0] as usize, t.info.dims[1] as usize);
-        // Transpose (din, dout) -> (dout, din). Guard against a dims/data mismatch (some GGUFs
-        // report logical dims that differ from the packed byte count).
+        // Transpose (din, dout) -> (dout, din).
         let mut out = vec![0.0f32; data.len()];
-        let n = data.len();
-        if din * dout == n {
-            for r in 0..din {
-                for c in 0..dout {
-                    out[c * din + r] = data[r * dout + c];
-                }
+        for r in 0..din {
+            for c in 0..dout {
+                out[c * din + r] = data[r * dout + c];
             }
-        } else {
-            // dims/data mismatch (quantized packing): transpose using the DATA's implied shape.
-            let rows = n / dout.max(1);
-            let mut out2 = vec![0.0f32; n];
-            for r in 0..rows {
-                for c in 0..dout {
-                    out2[c * rows + r] = data[r * dout + c];
-                }
-            }
-            out = out2;
         }
         out
     } else {
         data
     };
-    Ok(Weight { rows, cols, data })
+    if std::env::var_os("SDRSC_DEBUG_WEIGHTS").is_some() {
+        eprintln!("sdrsc: weight {name}: -> Weight rows={rows} cols={cols} len={}", data.len());
+    }
+    Ok(Weight { rows, cols, data, id: WEIGHT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) })
 }
 
 fn transpose2(data: &[f32], rows: usize, cols: usize) -> Vec<f32> {
@@ -138,6 +210,8 @@ impl RunContext {
     pub fn new(opt: Args) -> Result<Self> {
         let engine: Box<dyn Engine> = if opt.use_vulkan() {
             Box::new(crate::ops::VulkanEngine::new(0)?)
+        } else if opt.use_cuda() {
+            Box::new(crate::ops::CudaEngine::new(0)?)
         } else if opt.use_gpu() {
             Box::new(crate::ops::L0Engine::new()?)
         } else {
