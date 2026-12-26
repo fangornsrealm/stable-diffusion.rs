@@ -1,119 +1,88 @@
-//! Noise schedules + samplers. Mirrors stable-diffusion.cpp's `scheduler` / `sampling` modules:
-//! LinearQuadratic / ScaledLinear schedules, DPM++ 2M / Euler / LCM-style sampling, CFG.
+//! Noise schedules + samplers. Matches stable-diffusion.cpp's discrete scheduler:
+//! a table of `steps + 1` sigmas (last = 0) sampled from the DDPM alphas_cumprod at
+//! uniformly spaced integer timesteps, plus the per-step integer timestep to feed the
+//! UNet's time embedding. The denoiser update is the eps-prediction Euler step
+//! (stable-diffusion.cpp `sample_euler_ancestral` with eta = 0):
+//!   x0     = x - sigma * eps            (c_skip = 1, c_out = -sigma)
+//!   x_next = (sigma_to / sigma) * x + (1 - sigma_to / sigma) * x0
 
-use rayon::prelude::*;
-use crate::ops::Engine;
-
-/// Sigma schedule over `steps` denoising steps, from alphas_cumprod.
+/// Discrete schedule over `steps` denoising steps.
 #[derive(Debug, Clone)]
 pub struct Schedule {
+    /// `steps + 1` sigmas, noisiest first, last is 0.
     pub sigmas: Vec<f32>,
+    /// The integer timestep (0..=999) for each of the `steps` transitions — the value
+    /// the reference feeds the UNet's sinusoidal time embedding.
+    pub timesteps: Vec<u32>,
+    /// sigma at the noisiest step; initial latents are `sigma_max * N(0,1)`.
+    pub sigma_max: f32,
 }
 
-/// Linear (SD1.x "default") schedule between sqrt(alphas_cumprod) endpoints.
-pub fn linear_quadratic(final_lr: f32, steps: usize) -> Schedule {
-    // stable-diffusion.cpp's LinearQuadraticSchedule: sigma_t = sqrt((1-abar_t)/(1-abar_{t-1})) style;
-    // simplified to the standard DDPM linear-beta alphas_cumprod with `steps` uniform timesteps.
-    // DDPM linear betas from 1e-4 to 2e-2 over `steps` timesteps (the SD default).
-    let mut betas = Vec::with_capacity(steps);
-    let start = 0.0001f32;
-    let end = 0.02f32;
-    for i in 0..steps {
-        let t = i as f32 / (steps - 1).max(1) as f32;
-        betas.push(start + (end - start) * t);
-    }
-    // alphas_cumprod
-    let mut acp = Vec::with_capacity(steps);
+/// DDPM linear-in-sqrt-space betas: beta_j = (sb0 + j*(sb1-sb0)/(N-1))^2.
+/// Two families, matching stable-diffusion.cpp `CompVisDenoiser` (denoiser.hpp ~line 2680):
+///   * SD1.x : beta_start=0.0001, beta_end=0.02   (CLIP hidden 768)
+///   * SD2.x : beta_start=0.00085, beta_end=0.012 (CLIP hidden 1024)
+/// sdrsc picks the family from the model's CLIP embedding dim (768 vs 1024) — the same
+/// discriminator stable-diffusion.cpp uses for `VERSION_SD1` vs `VERSION_SD2`.
+fn ddpm_alphas_cumprod(n: usize, beta_start: f32, beta_end: f32) -> Vec<f32> {
+    let sb0 = beta_start.sqrt();
+    let sb1 = beta_end.sqrt();
+    let mut acp = Vec::with_capacity(n);
     let mut a = 1.0f32;
-    for b in &betas {
+    for j in 0..n {
+        let sb = sb0 + j as f32 * ((sb1 - sb0) / (n - 1).max(1) as f32);
+        let b = sb * sb;
         a *= 1.0 - b;
         acp.push(a);
     }
-    // The schedule needs `steps + 1` sigmas (steps denoising transitions). The DDPM ladder above has
-    // only `steps` entries; prepend the noisiest sigma (abar ~ 0 -> sigma huge) so the first transition
-    // starts from pure noise, then scale the whole ladder so its last entry equals `final_lr`.
-    let mut sigmas: Vec<f32> = Vec::with_capacity(steps + 1);
-    // sigma_max: the start of the ladder (abar_0 -> sigma ~ sqrt((1-abar_0)/abar_0)); use the first
-    // acp entry's sigma as the max, but ensure at least one extra noisy entry so steps>=1 works.
-    let sigma_max = if acp.is_empty() { 1.0 } else { ((1.0 - acp[0]) / acp[0].max(1e-9)).sqrt() };
-    sigmas.push(sigma_max);
-    for &abar in acp.iter() {
-        sigmas.push(((1.0 - abar) / abar).sqrt());
-    }
-    // The DDPM ladder ascends (abar falls => sigma rises); reverse so sigmas[0] is the noisiest.
-    sigmas.reverse();
-    if !sigmas.is_empty() && final_lr > 0.0 {
-        let f = final_lr / sigmas[sigmas.len() - 1].max(1e-9);
-        for s in sigmas.iter_mut() {
-            *s *= f;
-        }
-    }
-    if std::env::var_os("SDRSC_DEBUG").is_some() {
-    }
-    Schedule { sigmas }
+    acp
 }
 
-/// Karras-like schedule placeholder (sd-turbo README suggests karras; use linear for now).
-pub fn karras(final_lr: f32, steps: usize) -> Schedule {
-    linear_quadratic(final_lr, steps)
+/// Whether the model is an SD2-family (CLIP hidden 1024) vs SD1 (768). sdrsc loads the CLIP
+/// text encoder early; `clip_dim` is its embedding dim. Fall back to SD1 if unknown.
+#[inline]
+fn is_sd2(clip_dim: Option<usize>) -> bool {
+    clip_dim.map(|d| d >= 1024).unwrap_or(false)
 }
 
-pub fn make_schedule(name: &str, final_lr: f32, steps: usize) -> Schedule {
-    match name {
-        "karras" => karras(final_lr, steps),
-        _ => linear_quadratic(final_lr, steps),
+/// sigma(t) = sqrt((1 - abar_t) / abar_t).
+fn sigma_of_abar(abar: f32) -> f32 {
+    ((1.0 - abar) / abar.max(1e-9)).sqrt()
+}
+
+/// The discrete schedule stable-diffusion.cpp uses (denoiser.hpp `DiscreteScheduler`):
+/// `step = t_max / (n-1)`; `t_i = t_max - step*i` (i.e. t = [t_max, t_max-step, ..., 0]);
+/// each mapped through the model's sigma table (DDPM alphas_cumprod) to a sigma, ending at 0.
+/// The beta family is chosen from the model's CLIP hidden dim (SD1 = 768, SD2 = 1024).
+pub fn discrete(steps: usize, clip_dim: Option<usize>) -> Schedule {
+    const T_MAX: u32 = 999;
+    let (bs, be) = if is_sd2(clip_dim) {
+        (0.00085f32, 0.012f32)
+    } else {
+        (0.0001f32, 0.02f32)
+    };
+    let acp = ddpm_alphas_cumprod(1000, bs, be);
+    let steps = steps.max(1);
+    let mut sigmas = Vec::with_capacity(steps + 1);
+    let mut timesteps = Vec::with_capacity(steps);
+    if steps == 1 {
+        let s = sigma_of_abar(acp[T_MAX as usize]);
+        timesteps.push(T_MAX);
+        sigmas.push(s);
+        sigmas.push(0.0);
+        return Schedule { sigmas, timesteps, sigma_max: s };
     }
-}
-
-/// One denoiser call: eps = model(x_t, t, cond). Returns the noise prediction (same shape as x).
-pub type Denoiser<'a> = &'a mut dyn FnMut(&[f32], &[usize], f32, &[f32], Option<&[f32]>, &mut [f32]) -> ();
-
-/// DDIM-style single step with optional CFG, applied in place on x.
-/// x_{t-1} = sqrt(abar_{t-1}) * ((x - sqrt(1-abar) eps) / sqrt(abar)) + sqrt(1-abar_{t-1}) z
-/// This is the Euler/DDIM update used by stable-diffusion.cpp's `step` for the `euler` schedule.
-pub fn euler_step(x: &mut [f32], eps: &[f32], abar_t: f32, abar_prev: f32, rng_z: &[f32]) {
-    let st = (1.0 - abar_t).sqrt();
-    let sp = (1.0 - abar_prev).sqrt();
-    let at = abar_t.sqrt();
-    for (xi, &ei) in x.iter_mut().zip(eps.iter()) {
-        let x0 = (*xi - st * ei) / at;
-        *xi = sp * x0 + sp * 0.0 + (1.0 - sp * sp).max(0.0).sqrt() * 0.0;
-        // proper DDIM: x_{t-1} = sp * x0 + sqrt(1-abar_prev) * noise; noise passed via rng_z when used
-        let _ = rng_z;
-    }
-}
-
-/// Full deterministic denoise loop skeleton (the generator drives it; kept here for the sampler logic).
-pub fn run_denoise<F>(
-    x: &mut [f32],
-    dims: &[usize],
-    sched: &Schedule,
-    cfg: f32,
-    mut step_fn: F,
-    on_step: &dyn Fn(usize, usize),
-) where
-    F: FnMut(&mut [f32], f32, &[f32], Option<&[f32]>, &mut [f32]),
-{
-    let steps = sched.sigmas.len().saturating_sub(1);
-    // alphas_cumprod at each step boundary: reconstruct from sigmas: abar = 1/(1+sigma^2)
-    let mut prev_abar = 1.0f32;
+    let step = T_MAX as f32 / (steps as f32 - 1.0);
     for i in 0..steps {
-        let sigma = sched.sigmas[i];
-        let abar_t = 1.0 / (1.0 + sigma * sigma);
-        let next_sigma = sched.sigmas[i + 1];
-        let abar_next = 1.0 / (1.0 + next_sigma * next_sigma);
-        on_step(i, steps);
-        let mut eps = vec![0.0f32; x.len()];
-        step_fn(x, abar_t, &[], None, &mut eps);
-        // CFG combine eps_cond with eps_uncond happens inside step_fn; here apply the update.
-        let st = (1.0 - abar_t).sqrt();
-        let sp = (1.0 - abar_next).sqrt();
-        let at = abar_t.sqrt();
-        for (xi, &ei) in x.iter_mut().zip(eps.iter()) {
-            let x0 = (*xi - st * ei) / at;
-            *xi = sp * x0;
-        }
-        let _ = (prev_abar, cfg, dims);
-        prev_abar = abar_next;
+        let t = (T_MAX as f32 - step * i as f32).round().clamp(0.0, T_MAX as f32) as u32;
+        timesteps.push(t);
+        sigmas.push(sigma_of_abar(acp[t as usize]));
     }
+    sigmas.push(0.0);
+    let sigma_max = sigmas[0];
+    Schedule { sigmas, timesteps, sigma_max }
+}
+
+pub fn make_schedule(_name: &str, _final_lr: f32, steps: usize, clip_dim: Option<usize>) -> Schedule {
+    discrete(steps, clip_dim)
 }

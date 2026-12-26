@@ -94,6 +94,7 @@ __kernel void attn(__global const float* __restrict q, __global const float* __r
                    __global const float* __restrict v, __global float* __restrict out,
                    uint nh_q, uint nh_k, uint nq, uint nk, uint hd, float scale,
                    uint q_stride, uint k_stride, uint v_stride, uint o_stride) {
+  // token-major: q/out (nq, nh_q, hd), k/v (nk, nh_k, hd)
   __local float ls[256];
   uint t = get_group_id(0);           // query position 0..nq-1
   if (t >= nq) return;
@@ -107,7 +108,7 @@ __kernel void attn(__global const float* __restrict q, __global const float* __r
       uint kvh = h * nh_k / nh_q;
       float s = 0.0f;
       for (uint d = 0; d < hd; d++)
-        s += q[((size_t)h * nq + t) * hd + d] * k[((size_t)kvh * nk + p) * hd + d];
+        s += q[((size_t)t * nh_q + h) * hd + d] * k[((size_t)p * nh_k + kvh) * hd + d];
       s *= scale;
       m = fmax(m, s);
     }
@@ -118,7 +119,7 @@ __kernel void attn(__global const float* __restrict q, __global const float* __r
       uint kvh = h * nh_k / nh_q;
       float s = 0.0f;
       for (uint d = 0; d < hd; d++)
-        s += q[((size_t)h * nq + t) * hd + d] * k[((size_t)kvh * nk + p) * hd + d];
+        s += q[((size_t)t * nh_q + h) * hd + d] * k[((size_t)p * nh_k + kvh) * hd + d];
       s = expf_(s * scale - m);
       l += s;
     }
@@ -131,11 +132,11 @@ __kernel void attn(__global const float* __restrict q, __global const float* __r
         uint kvh = h * nh_k / nh_q;
         float s = 0.0f;
         for (uint dd = 0; dd < hd; dd++)
-          s += q[((size_t)h * nq + t) * hd + dd] * k[((size_t)kvh * nk + p) * hd + dd];
+          s += q[((size_t)t * nh_q + h) * hd + dd] * k[((size_t)p * nh_k + kvh) * hd + dd];
         s = expf_(s * scale - m) * rl;
-        acc += s * v[((size_t)kvh * nk + p) * hd + d];
+        acc += s * v[((size_t)p * nh_k + kvh) * hd + d];
       }
-      out[(((size_t)h * nq) + t) * hd + d] = acc;
+      out[(((size_t)t * nh_q) + h) * hd + d] = acc;
     }
   }
 }

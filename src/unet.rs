@@ -17,6 +17,10 @@ use crate::model_io::{RunContext, load_weight, to_f32};
 use crate::ops::{Act, Engine, Weight};
 use anyhow::{Result, bail, ensure};
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+// Count of resblock-stage dumps performed (for debug: dump exactly b1's 6 stages, then stop).
+static RB_DUMP_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// 2D conv as im2col + `Engine::gemm`. Weight (out_c, in_c*k*k) row-major; same-padding, stride 1 or 2.
 #[derive(Clone)]
@@ -49,13 +53,19 @@ impl Conv2d {
         let data = to_f32(&wt)?;
         let k2 = kh * kw;
         let w = if gguf {
-            // data is (kh*kw*in_c, out_c) row-major; transpose to (out_c, in_c*k*k).
+            // GGML stores the conv kernel as [KW, KH, IC, OC] (KW fastest):
+            //   flat(kx, ky, ic, oc) = kx + ky*KW + ic*KW*KH + oc*KW*KH*IC
+            // (confirmed against ggml-cpu `ggml_compute_forward_conv_2d_impl` and the dw path).
+            // sdrsc's im2col fills each row as (ic, ky, kx) -> we want W[oc, ic, ky, kx] with that
+            // same (ic, ky, kx) inner order, i.e. w[oc*in_c*k2 + ic*k2 + ky*kh + kx].
             let mut w = vec![0.0f32; out_c * in_c * k2];
             for oc in 0..out_c {
                 for ic in 0..in_c {
-                    for kk in 0..k2 {
-                        // element (row = kk*in_c + ic, col = oc)
-                        w[oc * in_c * k2 + ic * k2 + kk] = data[(kk * in_c + ic) * out_c + oc];
+                    for kx in 0..kw {
+                        for ky in 0..kh {
+                            w[oc * in_c * k2 + ic * k2 + ky * kh + kx] =
+                                data[kx + ky * kw + ic * k2 + oc * in_c * k2];
+                        }
                     }
                 }
             }
@@ -83,6 +93,18 @@ impl Conv2d {
         let rows = b * oh * ow;
         let cols = self.in_c * k * k;
         if std::env::var_os("SDRSC_DEBUG").is_some() {
+            eprintln!("sdrsc: conv {}x{}x{}x{} stride={} in_c={} out_c={} k={}", b, h, w, x.dims[1], self.stride, self.in_c, self.out_c, k);
+            eprintln!("sdrsc:   w.data rms={:.5} len={} rows={} cols={}", (self.w.data.iter().map(|v| v*v).sum::<f32>() / self.w.data.len() as f32).sqrt(), self.w.data.len(), self.w.rows, self.w.cols);
+            // per-output-channel weight row rms (first few)
+            let nrows = self.w.data.len() / cols.max(1);
+            let mut row_rms = Vec::with_capacity(nrows.min(3));
+            for r in 0..nrows.min(3) {
+                let start = r * cols;
+                let end = (r + 1) * cols;
+                let row = &self.w.data[start..end.min(self.w.data.len())];
+                row_rms.push((row.iter().map(|v| v * v).sum::<f32>() / row.len().max(1) as f32).sqrt());
+            }
+            eprintln!("sdrsc:   weight rows={} cols={} first-row rms ~{:?}", nrows, cols, row_rms);
         }
         // im2col: (rows, cols)
         let mut cols_t = Act::zeros(&[rows, cols]);
@@ -110,6 +132,17 @@ impl Conv2d {
                     }
                 }
             });
+        if self.in_c == 4 {
+            if let Ok(p) = std::env::var("SDRSC_DUMP_IM2COL") {
+            let bytes: Vec<u8> = cols_t.data.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let _ = std::fs::write(format!("{}_im2col_{}x{}", p, rows, cols), bytes);
+            let wbytes: Vec<u8> = self.w.data.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let _ = std::fs::write(format!("{}_w_{}x{}", p, self.out_c, cols), wbytes);
+            let bbytes: Vec<u8> = self.b.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let _ = std::fs::write(format!("{}_b", p), bbytes);
+            eprintln!("sdrsc: dumped im2col {}x{} and w {}x{} to {}", rows, cols, self.out_c, cols, p);
+            }
+        }
         // gemm + bias through the engine (rows, cols) @ (out_c, cols)^T + bias. The weight is stored
         // (out_c, in_c*k*k) row-major, i.e. exactly the (n, k) layout the engine's gemm wants.
         let w = crate::ops::Weight { rows: self.out_c, cols, data: self.w.data.clone(), id: self.w.id };
@@ -119,6 +152,26 @@ impl Conv2d {
             Some(crate::ops::Act::from(&[1, self.out_c], self.b.clone()))
         };
         eng.gemm(&cols_t, &w, bias.as_ref(), out);
+        // The engine's gemm writes out as [spatial, channel] (row r = b*oh*ow + oy*ow+ox,
+        // column j = output channel), i.e. NHWC. But the conv output is consumed as NCHW
+        // (b, out_c, oh, ow), the layout every downstream op (GroupNorm, attention, the
+        // next conv's im2col) expects. Transpose into NCHW here. This single swap was the
+        // root-cause bug: it transposed every conv in the UNet/VAE, scrambling the network.
+        let oc = self.out_c;
+        let spc = oh * ow;
+        let b = x.dims[0];
+        let nsp = b * spc;
+        let mut t = vec![0.0f32; nsp * oc];
+        for sp in 0..nsp {
+            let bi = sp / spc;
+            let rem = sp % spc;
+            let src = sp * oc;
+            let dst_base = bi * oc * spc + rem;
+            for j in 0..oc {
+                t[dst_base + j * spc] = out.data[src + j];
+            }
+        }
+        out.data = t;
         let _ = (oh, ow);
     }
 }
@@ -167,9 +220,11 @@ fn group_norm(x: &mut Act, w: &[f32], b: &[f32], groups: usize, eps: f32) {
 }
 
 fn silu_inplace(x: &mut Act) {
+    // SiLU(x) = x * sigmoid(x) = x / (1 + e^{-x}).
+    // (The old code used e^{+x}, which is a different function and scrambled every
+    // resblock/attention/MLP activation — the source of the noise-image bug.)
     x.data.par_iter_mut().for_each(|v| {
-        let e = v.exp();
-        *v = *v / (1.0 + e);
+        *v = *v / (1.0 + (-*v).exp());
     });
 }
 
@@ -206,11 +261,30 @@ impl ResBlock {
     }
 
     pub fn forward(&self, eng: &dyn Engine, x: &Act, temb: &[f32], out: &mut Act) {
+        let dbg = std::env::var_os("SDRSC_RB").map(|v| v).is_some();
+        let rms_of = |a: &Act| (a.data.iter().map(|v| v * v).sum::<f32>() / a.data.len().max(1) as f32).sqrt();
+        let dump = |a: &Act, tag: &str| {
+            if let Ok(p) = std::env::var("SDRSC_DUMP_RB") {
+                // dump exactly b1's six stages (first 320ch/32x32 resblock), then stop
+                if a.dims[1] == 320 && a.dims[2] == 32 && a.dims[3] == 32
+                    && RB_DUMP_COUNT.fetch_add(1, Ordering::Relaxed) < 6
+                {
+                    let bytes: Vec<u8> = a.data.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    let _ = std::fs::write(format!("{}_{tag}", p), bytes);
+                }
+            }
+        };
         let mut h = x.clone();
         group_norm(&mut h, &self.gn1.0, &self.gn1.1, 32, 1e-6);
+        if dbg { eprintln!("sdrsc RB: after GN1 rms={:.5}", rms_of(&h)); }
+        dump(&h, "gn1");
         silu_inplace(&mut h);
+        if dbg { eprintln!("sdrsc RB: after silu1 rms={:.5}", rms_of(&h)); }
+        dump(&h, "silu1");
         let mut c1 = Act::zeros(&[h.dims[0], self.conv1.out_c, h.dims[2], h.dims[3]]);
         self.conv1.forward(eng, &h, &mut c1);
+        if dbg { eprintln!("sdrsc RB: after conv1 rms={:.5}", rms_of(&c1)); }
+        dump(&c1, "conv1");
         h = c1;
         if let Some((ew, eb)) = &self.emb {
             // emb: (B, C) -> silu -> linear -> add broadcast over spatial
@@ -237,9 +311,12 @@ impl ResBlock {
             }
         }
         group_norm(&mut h, &self.gn2.0, &self.gn2.1, 32, 1e-6);
+        dump(&h, "gn2");
         silu_inplace(&mut h);
+        dump(&h, "silu2");
         let mut h2 = Act::zeros(&[h.dims[0], self.conv2.out_c, h.dims[2], h.dims[3]]);
         self.conv2.forward(eng, &h, &mut h2);
+        dump(&h2, "conv2");
         // residual: out = h2 + x (or skip-conv(x))
         match &self.skip {
             Some(sc) => {
@@ -353,11 +430,12 @@ impl CrossAttention {
         self.to_q.forward(eng, x, &mut q);
         self.to_k.forward(eng, ctx, &mut k);
         self.to_v.forward(eng, ctx, &mut v);
-        // attention: (B, nh, n, dh) — engine attention handles GQA mapping; heads=nh here.
-        let mut q4 = Act::from(&[b, nh, n, dh], q.data.clone());
-        let mut k4 = Act::from(&[b, nh, m, dh], k.data.clone());
-        let mut v4 = Act::from(&[b, nh, m, dh], v.data.clone());
-        let mut o4 = Act::zeros(&[b, nh, n, dh]);
+        // attention: token-major (B, n, nh, dh) — the linear layers output (n, nh*dh) so the
+        // flat data is (token, head, dim); engine attention is GQA-capable (heads=nh here).
+        let mut q4 = Act::from(&[b, n, nh, dh], q.data.clone());
+        let mut k4 = Act::from(&[b, m, nh, dh], k.data.clone());
+        let mut v4 = Act::from(&[b, m, nh, dh], v.data.clone());
+        let mut o4 = Act::zeros(&[b, n, nh, dh]);
         eng.attention(&q4, &k4, &v4, &mut o4);
         let mut o = Act::from(&[b * n, inner], o4.data.clone());
         self.to_out.forward(eng, &o, out);
@@ -374,8 +452,10 @@ impl FeedForward {
     pub fn forward(&self, eng: &dyn Engine, x: &Act, out: &mut Act) {
         let mut mid = Act::zeros(&[x.dims[0] * x.dims[1], self.net0.w.rows]);
         self.net0.forward(eng, x, &mut mid);
-        silu_inplace(&mut mid);
-        self.net2.forward(eng, &mid, out);
+        // the reference FeedForward uses GELU after fc1 (ggml_ext_gelu), not SiLU.
+        let mut g = Act::zeros(&mid.dims);
+        eng.gelu(&mid, &mut g);
+        self.net2.forward(eng, &g, out);
     }
 }
 
@@ -437,18 +517,15 @@ impl SpatialTransformer {
             let mut f3 = Act::from(&[b, n, c], f.data.clone());
             add_inplace(&mut seq, &f3);
         }
-        // proj_out 1x1 + residual
+        // proj_out 1x1 + residual against the ORIGINAL input x (reference: `x = proj_out(x); ...; x_in + x`)
         let mut flat = Act::zeros(&[b * n, c]);
-        let mut seq2 = Act::from(&[b, n, c], seq.data.clone());
-        // flatten for the conv path
         let mut flat_in = Act::from(&[b, c, h, w], seq.data.clone());
         self.proj_out.forward(eng, &flat_in, &mut flat);
         out.data
             .par_iter_mut()
             .zip(flat.data.par_iter())
-            .zip(seq.data.par_iter())
-            .for_each(|((o, f), s)| *o = *f + *s);
-        let _ = seq2;
+            .zip(x.data.par_iter())
+            .for_each(|((o, f), xv)| *o = *f + *xv);
     }
 }
 
@@ -643,6 +720,9 @@ impl Unet {
                     level.push(OutputBlock::Resnet(ResBlock::from_gguf(file, &base)?));
                 } else if file.has(&format!("{base}.norm.weight")) {
                     level.push(OutputBlock::Attn(SpatialTransformer::from_gguf(file, &base, 0, 0, 1)?));
+                } else if file.has(&format!("{base}.conv.weight")) {
+                    // UpSampleBlock: nearest-neighbor 2x upsample + 3x3 conv, stored as {base}.conv
+                    level.push(OutputBlock::Up(UpSample::from_gguf(file, &format!("{base}.conv"))?));
                 } else if file.has(&format!("{base}.weight")) {
                     // bare conv: an upsample (1x1) when the level is not the last, else a downsample
                     let is_up = i != *output_levels.last().unwrap();
@@ -654,6 +734,17 @@ impl Unet {
                 }
             }
             output_blocks.push(level);
+        }
+        if std::env::var_os("SDRSC_DEBUG").is_some() {
+            for (i, level) in output_blocks.iter().enumerate() {
+                let kinds: Vec<&str> = level.iter().map(|b| match b {
+                    OutputBlock::Resnet(_) => "RES",
+                    OutputBlock::Attn(_) => "ATTN",
+                    OutputBlock::Up(_) => "UP",
+                    OutputBlock::Down(_) => "DOWN",
+                }).collect();
+                eprintln!("sdrsc: output_blocks[{}] = {:?}", i, kinds);
+            }
         }
         let out_norm = (to_f32(&file.require("model.diffusion_model.out.0.weight")?)?, to_f32(&file.require("model.diffusion_model.out.0.bias")?)?);
         let out_conv = Conv2d::from_gguf(file, "model.diffusion_model.out.2", 1)?;
@@ -679,11 +770,21 @@ impl Unet {
         let _ = temb_dim;
         let mut t_emb = Act::zeros(&[b, temb_dim]);
         sinusoidal_embedding(t, b, temb_dim, &mut t_emb);
+        if std::env::var_os("SDRSC_DUMP_EMB2").is_some() {
+            let bytes: Vec<u8> = t_emb.data.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let _ = std::fs::write("/tmp/alter-zero-1028/18f4be76daf7d84f-22224a/scratchpad/sdrsc_sinusoidal.bin", bytes);
+        }
         let mut emb = Act::zeros(&[b, self.time_embed.0.w.rows]);
         self.time_embed.0.forward(eng, &t_emb, &mut emb);
         silu_inplace(&mut emb);
         let mut emb2 = Act::zeros(&[b, self.time_embed.1.w.rows]);
         self.time_embed.1.forward(eng, &emb, &mut emb2);
+        if let Ok(p) = std::env::var("SDRSC_DUMP_EMB2") {
+            let bytes: Vec<u8> = emb2.data.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let _ = std::fs::write(&p, bytes);
+            let rr: f32 = (emb2.data.iter().map(|v| v * v).sum::<f32>() / emb2.data.len() as f32).sqrt();
+            eprintln!("sdrsc: emb2 rms={:.5} (ref 0.4651) t={}", rr, t);
+        }
 
         // in conv: input_blocks.0.0 is a stride-1 4->320 conv, so the output keeps the input's
         // spatial size and takes the conv's output channel count (not the input's 4). See the
@@ -694,17 +795,35 @@ impl Unet {
                         if self.in_conv.stride == 1 { x.dims[3] } else { x.dims[3] / 2 });
         let mut h = Act::zeros(&[b, self.in_conv.out_c, oh, ow]);
         if std::env::var_os("SDRSC_DEBUG").is_some() {
+            eprintln!("sdrsc: unet IN x rms={:.4} (t={})", (x.data.iter().map(|v| v*v).sum::<f32>() / x.data.len() as f32).sqrt(), t);
         }
         self.in_conv.forward(eng, x, &mut h);
         if std::env::var_os("SDRSC_DEBUG").is_some() {
+            let hr: f32 = (h.data.iter().map(|v| v*v).sum::<f32>() / h.data.len() as f32).sqrt();
+            eprintln!("sdrsc: unet in_conv OUT rms={:.4} dims={:?}", hr, h.dims);
+            // dump to a file for direct comparison (B,C,H,W f32)
+            if let Ok(p) = std::env::var("SDRSC_DUMP_INCONV") {
+                let bytes: Vec<u8> = h.data.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let _ = std::fs::write(&p, bytes);
+            }
         }
 
         // down path
         let mut hs: Vec<Act> = Vec::new();
         hs.push(h.clone());
         if std::env::var_os("SDRSC_DEBUG").is_some() {
+            eprintln!("sdrsc: unet input_blocks={} middle_attn={} output_levels={:?}",
+                self.input_blocks.len(), self.middle.1.is_some(), self.output_blocks.iter().map(|l| l.len()).collect::<Vec<_>>());
+        }
+        if std::env::var_os("SDRSC_DEBUG").is_some() {
         }
         for blk in self.input_blocks.iter() {
+            // The reference (unet.hpp down path) pushes a skip after each resnet and after each
+            // downsample, but NOT after an attention block (attention merges into its resnet's
+            // activation). Pushing one skip per flat block over-counts and misaligns the up path's
+            // LIFO pops, which is what scrambled the spatial resolution. Match the reference: push
+            // only for Resnet and Down, leaving Attn as an in-place refinement of the current skip.
+            let is_skip = matches!(blk, InputBlock::Resnet(_) | InputBlock::Down(_));
             match blk {
                 InputBlock::Resnet(r) => {
                     // Use the block's output channel count, not h.dims[1] (the input channels).
@@ -724,7 +843,13 @@ impl Unet {
                     h = o;
                 }
             }
-            hs.push(h.clone());
+            if is_skip {
+                hs.push(h.clone());
+                if std::env::var_os("SDRSC_DEBUG").is_some() {
+                    let rr: f32 = (h.data.iter().map(|v| v*v).sum::<f32>() / h.data.len() as f32).sqrt();
+                    eprintln!("sdrsc: unet DOWN block done h rms={:.4} dims={:?}", rr, h.dims);
+                }
+            }
         }
 
         // middle
@@ -743,12 +868,36 @@ impl Unet {
         // up path: the reference pops one skip per resnet block (hs is LIFO), concatenates it with h,
         // runs the resnet, then applies attention / upsample at level boundaries.
         let mut skips: Vec<Act> = hs;
-        for level in self.output_blocks.iter() {
-            for blk in level.iter() {
+        let mut n_resnet_up = 0usize;
+        if std::env::var_os("SDRSC_DEBUG").is_some() {
+            eprintln!("sdrsc: unet down skips={} (expect up resnets to equal this)", skips.len());
+        }
+        for (li, level) in self.output_blocks.iter().enumerate() {
+            for (bi, blk) in level.iter().enumerate() {
+                let kind = match blk {
+                    OutputBlock::Resnet(_) => "RES",
+                    OutputBlock::Attn(_) => "ATTN",
+                    OutputBlock::Up(_) => "UP",
+                    OutputBlock::Down(_) => "DOWN",
+                };
+                if std::env::var_os("SDRSC_DEBUG").is_some() {
+                    let (hh, ww) = (h.dims[2], h.dims[3]);
+                    let cc = h.dims[1];
+                    eprintln!("sdrsc: UP[{}.{}] {}  in=[{},{}]", li, bi, kind, cc, hh);
+                }
+                let h_in = h.dims.clone();
                 match blk {
                     OutputBlock::Resnet(r) => {
+                        n_resnet_up += 1;
+                        if skips.is_empty() && std::env::var_os("SDRSC_DEBUG").is_some() {
+                            eprintln!("sdrsc: unet resnet #{n_resnet_up} has NO skip (falling back to h)");
+                        }
                         let skip = skips.pop().unwrap_or_else(|| h.clone());
-                        let cat = concat_channels(&skip, &h);
+                        // Reference order (unet.hpp: `h = ggml_concat(ctx, h, h_skip, 2)`): the
+                        // current feature map's channels come first, then the skip's. The old code
+                        // had these reversed, feeding every up-path resblock a channel-swapped
+                        // input (its in_conv was trained on [h, skip] order).
+                        let cat = concat_channels(&h, &skip);
                         let mut o = Act::zeros(&[b, r.conv2.out_c, cat.dims[2], cat.dims[3]]);
                         r.forward(eng, &cat, &emb2.data, &mut o);
                         h = o;
@@ -808,14 +957,17 @@ fn concat_channels(a: &Act, b: &Act) -> Act {
     out
 }
 
-/// Sinusoidal timestep embedding (the 320-dim one SD uses): emb[2i] = sin(t/10000^(2i/d)), emb[2i+1] = cos(...).
+/// Sinusoidal timestep embedding matching ggml's `GGML_OP_TIMESTEP_EMBEDDING` (max_period = 10000):
+/// `emb[j] = cos(t * exp(-ln(10000) * j / half))` for j < half, `emb[j + half] = sin(...)`.
+/// (The block layout [cos...; sin...] — NOT the interleaved [sin,cos,sin,cos] the old code used,
+/// which fed the time MLP a scrambled embedding and broke the whole UNet's conditioning.)
 fn sinusoidal_embedding(t: f32, b: usize, dim: usize, out: &mut Act) {
     let half = dim / 2;
-    for i in 0..half {
-        let freq = (i as f32) / half as f32;
-        let angle = t / 10000f32.powf(freq);
-        out.data[i * 2] = angle.sin();
-        out.data[i * 2 + 1] = angle.cos();
+    for j in 0..half {
+        let freq = (-(10000f32).ln() * j as f32 / half as f32).exp();
+        let angle = t * freq;
+        out.data[j] = angle.cos();
+        out.data[j + half] = angle.sin();
     }
     let first: Vec<f32> = out.data[0..dim].to_vec();
     for r in 1..b {

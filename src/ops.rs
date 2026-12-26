@@ -81,6 +81,13 @@ pub trait Engine: Send + Sync {
     /// Attention: q (B, nh_q, nq, hd), k/v (B, nh_k, nk, hd) -> out (B, nh_q, nq, hd);
     /// non-causal softmax over nk keys, GQA mapping h -> h * nh_k / nh_q, scale = 1/sqrt(hd).
     fn attention(&self, q: &Act, k: &Act, v: &Act, out: &mut Act);
+    /// Causal (lower-triangular) attention — the CLIP text encoder attends only to prior tokens.
+    /// UNet/VAE attention is bidirectional and uses `attention`. Default runs the CPU reference;
+    /// the GPU wrappers inherit it (they already fall back to `CpuEngine`).
+    fn attention_causal(&self, q: &Act, k: &Act, v: &Act, out: &mut Act) {
+        static CPU: std::sync::OnceLock<CpuEngine> = std::sync::OnceLock::new();
+        CPU.get_or_init(Default::default).attention_causal(q, k, v, out);
+    }
 }
 
 pub fn ceil_div(a: usize, b: usize) -> usize { a.div_ceil(b) }
@@ -178,21 +185,24 @@ impl Engine for CpuEngine {
         });
     }
 
+    /// Token-major attention: q/k/v/out dims are (b, n, nh, hd).
+    /// q: (b, nq, nhq, hd), k: (b, nk, nhk, hd), v: (b, nk, nhk, hd), out: (b, nq, nhq, hd).
+    /// GQA supported via nhk < nhq.
     fn attention(&self, q: &Act, k: &Act, v: &Act, out: &mut Act) {
-        let (b, nhq, nq, hd) = (q.dims[0], q.dims[1], q.dims[2], q.dims[3]);
-        let (nhk, nk) = (k.dims[1], k.dims[2]);
+        let (b, nq, nhq, hd) = (q.dims[0], q.dims[1], q.dims[2], q.dims[3]);
+        let (nk, nhk) = (k.dims[1], k.dims[2]);
         let scale = 1.0 / (hd as f32).sqrt();
         out.data.par_iter_mut().enumerate().for_each(|(oi, o)| {
-            let bi = oi / (nhq * nq * hd);
-            let h = (oi / (nq * hd)) % nhq;
-            let t = (oi / hd) % nq;
-            let d = oi % hd;
+            let bi = oi / (nq * nhq * hd);
+            let t  = (oi / (nhq * hd)) % nq;
+            let h  = (oi / hd) % nhq;
+            let d  = oi % hd;
             let kvh = h * nhk / nhq;
             let mut m = f32::NEG_INFINITY;
             let mut scores: Vec<f32> = Vec::with_capacity(nk);
             for p in 0..nk {
-                let ko = ((bi * nhk + kvh) * nk + p) * hd;
-                let qo = ((bi * nhq + h) * nq + t) * hd;
+                let qo = ((bi * nq + t) * nhq + h) * hd;
+                let ko = ((bi * nk + p) * nhk + kvh) * hd;
                 let mut s = 0.0;
                 for i in 0..hd {
                     s += q.data[qo + i] * k.data[ko + i];
@@ -207,7 +217,49 @@ impl Engine for CpuEngine {
             let mut acc = 0.0;
             for (p, s) in scores.iter().enumerate() {
                 let w = (*s - m).exp() * rl;
-                let vo = ((bi * nhk + kvh) * nk + p) * hd + d;
+                let vo = ((bi * nk + p) * nhk + kvh) * hd + d;
+                acc += w * v.data[vo];
+            }
+            *o = acc;
+        });
+    }
+
+    fn attention_causal(&self, q: &Act, k: &Act, v: &Act, out: &mut Act) {
+        // Lower-triangular masking: query token t may attend to key positions p <= t.
+        // (q, k, v are token-major (b, n, nh, dh); here nq == nk for the text encoder.)
+        let (b, nq, nhq, hd) = (q.dims[0], q.dims[1], q.dims[2], q.dims[3]);
+        let (nk, nhk) = (k.dims[1], k.dims[2]);
+        let scale = 1.0 / (hd as f32).sqrt();
+        out.data.par_iter_mut().enumerate().for_each(|(oi, o)| {
+            let bi = oi / (nq * nhq * hd);
+            let t  = (oi / (nhq * hd)) % nq;
+            let h  = (oi / hd) % nhq;
+            let d  = oi % hd;
+            let kvh = h * nhk / nhq;
+            let mut m = f32::NEG_INFINITY;
+            let mut scores: Vec<f32> = Vec::with_capacity(nk);
+            for p in 0..nk.min(t + 1) {
+                let qo = ((bi * nq + t) * nhq + h) * hd;
+                let ko = ((bi * nk + p) * nhk + kvh) * hd;
+                let mut s = 0.0;
+                for i in 0..hd {
+                    s += q.data[qo + i] * k.data[ko + i];
+                }
+                s *= scale;
+                scores.push(s);
+                if s > m { m = s; }
+            }
+            if scores.is_empty() {
+                *o = 0.0;
+                return;
+            }
+            let mut l = 0.0;
+            for s in scores.iter() { l += (*s - m).exp(); }
+            let rl = 1.0 / l;
+            let mut acc = 0.0;
+            for (p, s) in scores.iter().enumerate() {
+                let w = (*s - m).exp() * rl;
+                let vo = ((bi * nk + p) * nhk + kvh) * hd + d;
                 acc += w * v.data[vo];
             }
             *o = acc;
@@ -347,8 +399,8 @@ impl Engine for L0Engine {
         if self.is_wedged() {
             return CpuEngine.attention(q, k, v, out);
         }
-        let (b, nhq, nq, hd) = (q.dims[0], q.dims[1], q.dims[2], q.dims[3]);
-        let (nhk, nk) = (k.dims[1], k.dims[2]);
+        let (b, nq, nhq, hd) = (q.dims[0], q.dims[1], q.dims[2], q.dims[3]);
+        let (nk, nhk) = (k.dims[1], k.dims[2]);
         let scale = 1.0 / (hd as f32).sqrt();
         let res = self.run1("attn", &[&q.data, &k.data, &v.data],
                             &[nhq as u64, nhk as u64, nq as u64, nk as u64, hd as u64, scale.to_bits() as u64],
@@ -583,8 +635,8 @@ impl Engine for CudaEngine {
         if self.is_wedged() {
             return CpuEngine.attention(q, k, v, out);
         }
-        let (b, nhq, nq, hd) = (q.dims[0], q.dims[1], q.dims[2], q.dims[3]);
-        let (nhk, nk) = (k.dims[1], k.dims[2]);
+        let (b, nq, nhq, hd) = (q.dims[0], q.dims[1], q.dims[2], q.dims[3]);
+        let (nk, nhk) = (k.dims[1], k.dims[2]);
         let scale = 1.0 / (hd as f32).sqrt();
         let t0 = std::time::Instant::now();
         let res = self.run1("attn", &[&q.data, &k.data, &v.data],
@@ -766,8 +818,8 @@ impl Engine for HipEngine {
         if self.is_wedged() {
             return CpuEngine.attention(q, k, v, out);
         }
-        let (b, nhq, nq, hd) = (q.dims[0], q.dims[1], q.dims[2], q.dims[3]);
-        let (nhk, nk) = (k.dims[1], k.dims[2]);
+        let (b, nq, nhq, hd) = (q.dims[0], q.dims[1], q.dims[2], q.dims[3]);
+        let (nk, nhk) = (k.dims[1], k.dims[2]);
         let scale = 1.0 / (hd as f32).sqrt();
         let res = self.run1("attn", &[&q.data, &k.data, &v.data],
                             &[nhq as u64, nhk as u64, nq as u64, nk as u64, hd as u64, scale.to_bits() as u64],
@@ -921,8 +973,8 @@ impl Engine for VulkanEngine {
         if self.is_wedged() {
             return CpuEngine.attention(q, k, v, out);
         }
-        let (b, nhq, nq, hd) = (q.dims[0], q.dims[1], q.dims[2], q.dims[3]);
-        let (nhk, nk) = (k.dims[1], k.dims[2]);
+        let (b, nq, nhq, hd) = (q.dims[0], q.dims[1], q.dims[2], q.dims[3]);
+        let (nk, nhk) = (k.dims[1], k.dims[2]);
         let scale = 1.0 / (hd as f32).sqrt();
         let res = self.run1("attn", &[&q.data, &k.data, &v.data],
                             &[nhq as u64, nhk as u64, nq as u64, nk as u64, hd as u64, scale.to_bits() as u64],

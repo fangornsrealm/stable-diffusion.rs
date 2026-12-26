@@ -56,6 +56,9 @@ pub fn generate_from_args<F: FnMut(String)>(
     // ---- text encoding ----
     if !args.prompt.is_empty() || args.negative_prompt.is_empty() {
         let mut te = text_encoder::TextEncoder::load(&file)?;
+        // Record the CLIP hidden dim so the scheduler picks the right beta family
+        // (SD1 = 768, SD2 = 1024) — the same discriminator stable-diffusion.cpp uses.
+        ctx.set_clip_dim(te.dim());
         if !args.prompt.is_empty() {
             let t = Instant::now();
             let emb = te.encode(&ctx, &args.prompt)?;

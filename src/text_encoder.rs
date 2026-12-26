@@ -33,6 +33,13 @@ pub struct TextEncoder {
     n_ctx: usize,
 }
 
+impl TextEncoder {
+    /// CLIP hidden dim (768 = SD1.x, 1024 = SD2.x) — drives the scheduler's beta family.
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+}
+
 /// LayerNorm with affine, host-side.
 fn ln(x: &mut Act, w: &[f32], b: &[f32], eps: f32) {
     let cols = *x.dims.last().unwrap();
@@ -71,32 +78,18 @@ impl TextEncoder {
         // Embedding tables are (vocab, dim) — NEVER transpose them (load_weight would produce a
         // dims-product-sized garbage vector; that was the multi-hour hang).
         let token_t = file.require(&format!("{prefix}.embeddings.token_embedding.weight"))?;
-        // The GGUF stores the table (dim, vocab) (transposed); safetensors stores the torch layout
-        // (vocab, dim). Normalize to (vocab, dim) so token rows are contiguous either way — the
-        // GGUF layout gets the manual transpose, the safetensors layout is used as-is.
-        let (d_stored, v_stored) = match token_t.info.dims.len() {
-            2 => (token_t.info.dims[0] as usize, token_t.info.dims[1] as usize),
-            _ => (1, token_t.data.len()),
-        };
-        let gguf_layout = matches!(file, crate::model_io::ModelFile::Gguf(_));
-        let token_emb = {
-            let raw = to_f32(&token_t)?;
-            let (d, v) = if gguf_layout { (d_stored, v_stored) } else { (v_stored, d_stored) };
-            // (d, v) -> (v, d): t[vi * d + di] = raw[di * v + vi]
-            let mut t = vec![0.0f32; v * d];
-            for vi in 0..v {
-                for di in 0..d {
-                    t[vi * d + di] = raw[di * v + vi];
-                }
-            }
-            t
-        };
-        // The embedding table is (vocab, dim) after the normalization above; the model dim is the
-        // second axis. Reading the first axis as the dim made every downstream shape explode (the hang).
+        // The GGUF stores the table with ne0 fastest. For token_embedding ne=[1024, 49408], i.e.
+        // ne0=dim(1024) fastest, ne1=vocab(49408): flat = vocab_idx * dim + dim_idx — the (vocab, dim)
+        // row-major layout we want. NO transpose (the old code transposed it, scrambling every token
+        // row). Safetensors stores the torch layout (vocab, dim) too, so both are used as-is.
+        let token_emb = to_f32(&token_t)?;
+        // The embedding table is (vocab, dim); the model dim is the first axis (ne0=1024).
         let dim = match token_t.info.dims.len() {
-            2 if gguf_layout => token_t.info.dims[0] as usize,
-            2 => token_t.info.dims[1] as usize,
-            _ => token_emb.len(),
+            2 => token_t.info.dims[0] as usize,
+            _ => {
+                let n = token_emb.len();
+                (n / 49408).max(1)
+            }
         };
         let pos_emb = if file.has(&format!("{prefix}.embeddings.position_embedding.weight")) {
             to_f32(&file.require(&format!("{prefix}.embeddings.position_embedding.weight"))?)?
@@ -160,7 +153,8 @@ impl TextEncoder {
     /// (BOS + EOS + padding), matching stable-diffusion.cpp's unconditional path.
     pub fn encode(&self, ctx: &RunContext, prompt: &str) -> Result<Embeddings> {
         let ids: Vec<u32> = if prompt.trim().is_empty() {
-            let mut v = vec![crate::tokenizer::EOS; self.n_ctx];
+            // Empty prompt: BOS + PAD(0) padding (the reference pads with CLIP pad id 0, not EOS).
+            let mut v = vec![crate::tokenizer::PAD; self.n_ctx];
             v[0] = crate::tokenizer::BOS;
             v
         } else {
@@ -177,6 +171,9 @@ impl TextEncoder {
         let n = ids.len().min(self.n_ctx);
         let eng = ctx.engine.as_ref();
         let dim = self.dim;
+        if std::env::var_os("SDRSC_DEBUG").is_some() {
+            eprintln!("sdrsc: te ids[0..14]={:?} dim={} vocab={}", &ids[..ids.len().min(14)], dim, self.vocab_size);
+        }
 
         // token + position embedding
         let mut x = Act::zeros(&[n, dim]);
@@ -187,26 +184,34 @@ impl TextEncoder {
             x.data[i * dim..(i + 1) * dim].copy_from_slice(row);
         }
         if !self.pos_emb.is_empty() {
-            // position_embedding.weight is (dim, n_ctx) in this GGUF (column-major per token);
-            // add pos_emb[:, i] to x[:, i].
-            let pc = self.pos_emb.len() / self.n_ctx;
-            for i in 0..n.min(self.n_ctx) {
-                for d in 0..dim.min(pc) {
+            // position_embedding.weight is stored (dim, n_ctx) in GGUF (ne0=dim fastest):
+            // flat = token*dim + dim_idx, i.e. (token, dim) row-major — index with stride dim.
+            let n = n.min(self.n_ctx);
+            let pc = dim; // stride for token index in the flat (token, dim) layout
+            for i in 0..n {
+                for d in 0..dim {
                     x.data[i * dim + d] += self.pos_emb[i * pc + d];
                 }
             }
         }
 
+        if std::env::var_os("SDRSC_DEBUG").is_some() {
+            let rms: f32 = (x.data.iter().map(|v| v * v).sum::<f32>() / x.data.len() as f32).sqrt();
+            let mx = x.data.iter().fold(f32::NEG_INFINITY, |a, b| a.max(*b));
+            let mn = x.data.iter().fold(f32::INFINITY, |a, b| a.min(*b));
+            eprintln!("sdrsc: te x(emb) rms={:.4} max={:.4} min={:.4}", rms as f64, mx as f64, mn as f64);
+        }
         let mut h = x.clone();
         let mut qkv_out = Act::zeros(&[n, 3 * dim]);
         let mut proj_out = Act::zeros(&[n, dim]);
         let mut mid = Act::zeros(&[n, dim * 4]);
         let mut mlp_out = Act::zeros(&[n, dim]);
         let mut normed = Act::zeros(&[n, dim]);
-        let mut q4 = Act::zeros(&[1, self.layers[0].n_head, n, self.layers[0].d_head]);
-        let mut k4 = Act::zeros(&[1, self.layers[0].n_head, n, self.layers[0].d_head]);
-        let mut v4 = Act::zeros(&[1, self.layers[0].n_head, n, self.layers[0].d_head]);
-        let mut attn_out = Act::zeros(&[1, self.layers[0].n_head, n, self.layers[0].d_head]);
+        // token-major (1, n, nh, dh): the qkv gemm output is (n, nh*dh) = (token, head, dim)
+        let mut q4 = Act::zeros(&[1, n, self.layers[0].n_head, self.layers[0].d_head]);
+        let mut k4 = Act::zeros(&[1, n, self.layers[0].n_head, self.layers[0].d_head]);
+        let mut v4 = Act::zeros(&[1, n, self.layers[0].n_head, self.layers[0].d_head]);
+        let mut attn_out = Act::zeros(&[1, n, self.layers[0].n_head, self.layers[0].d_head]);
 
         for (li, layer) in self.layers.iter().enumerate() {
             let nh = layer.n_head;
@@ -216,6 +221,11 @@ impl TextEncoder {
             ln(&mut normed, &layer.ln1.0, &layer.ln1.1, 1e-5);
             
             eng.gemm(&normed, &layer.qkv.0, Some(&Act::from(&[1, 3 * dim], layer.qkv.1.clone())), &mut qkv_out);
+            if li == 0 && std::env::var_os("SDRSC_DEBUG").is_some() {
+                let normed_rms: f32 = (normed.data.iter().map(|v| v*v).sum::<f32>() / normed.data.len() as f32).sqrt();
+                let q_rms: f32 = (qkv_out.data[..dim].iter().map(|v| v*v).sum::<f32>() / dim as f32).sqrt();
+                eprintln!("sdrsc: layer0 normed rms={:.4} q(rms of first dim chunk)={:.4}", normed_rms as f64, q_rms as f64);
+            }
             
             for t in 0..n {
                 for hh in 0..nh {
@@ -227,16 +237,17 @@ impl TextEncoder {
                     }
                 }
             }
-            eng.attention(&q4, &k4, &v4, &mut attn_out);
-            for t in 0..n {
-                for hh in 0..nh {
-                    for d in 0..dh {
-                        h.data[t * dim + hh * dh + d] = attn_out.data[(t * nh + hh) * dh + d];
-                    }
-                }
-            }
-            
-            eng.gemm(&h, &layer.out.0, Some(&Act::from(&[1, dim], layer.out.1.clone())), &mut proj_out);
+            // CLIP text attention is CAUSAL (lower-triangular) — standard CLIP and the reference
+            // (clip.hpp / MultiheadAttention) use the causal default. Token 0 (BOS) attending to
+            // only itself matching C++ at cos 0.98 confirms the causal path is correct; a
+            // bidirectional mask dropped even token 0 to 0.63, so causal is the reference behavior.
+            // Writes token-major (n, nh, dh). Flatten to (n, dim) so the out_proj gemm sees the
+            // correct 2-D shape (the engine's gemm reads `x.dims[len-2]` and `x.dims[len-1]` — a
+            // 4-D (1, n, nh, dh) shape gives (nh, dh) = (16, 64) instead of (n, dim) = (77, 1024),
+            // corrupting the projection).
+            eng.attention_causal(&q4, &k4, &v4, &mut attn_out);
+            attn_out.dims = vec![n, dim];
+            eng.gemm(&attn_out, &layer.out.0, Some(&Act::from(&[1, dim], layer.out.1.clone())), &mut proj_out);
             for i in 0..h.len() {
                 h.data[i] += proj_out.data[i];
             }
@@ -254,7 +265,11 @@ impl TextEncoder {
             for i in 0..h.len() {
                 h.data[i] += mlp_out.data[i];
             }
-            
+            if std::env::var_os("SDRSC_DEBUG").is_some() {
+                let rms: f32 = (h.data.iter().map(|v| v * v).sum::<f32>() / h.data.len() as f32).sqrt();
+                let mx = h.data.iter().fold(f32::MIN, |a, b| a.max(*b));
+                eprintln!("sdrsc: te layer {li} h rms={:.4} min={:.4}", rms as f64, mx as f64);
+            }
         }
 
         let mut emb = h;

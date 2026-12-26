@@ -57,7 +57,11 @@ impl Generator {
         let (w, h) = (opt.w as usize, opt.h as usize);
         ensure!(w % 8 == 0 && h % 8 == 0, "width/height must be multiples of 8");
 
-        // ---- initial latents: Gaussian noise (B=1, 4, h/8, w/8) ----
+        // ---- schedule first: init noise must be scaled to match sigma_max ----
+        let sched = scheduler::make_schedule(&opt.schedule, 0.0, opt.steps as usize, ctx.clip_dim());
+
+        // ---- initial latents: x = sigma_max * N(0,1) (B=1, 4, h/8, w/8) — the reference
+        // sampling starts from noise scaled to the max sigma of the discrete schedule. ----
         let mut rng = if opt.seed == 0 {
             rand::rngs::StdRng::from_entropy()
         } else {
@@ -66,8 +70,31 @@ impl Generator {
         use rand::{Rng, SeedableRng};
         let lz = (w / 8) * (h / 8);
         let mut latents = vec![0.0f32; 4 * lz];
+        // standard normals via Box-Muller (rand 0.8's gen::<f32> is uniform [0,1)); scale to sigma_max.
+        let mut have_spare = false;
+        let mut spare = 0.0f32;
         for v in latents.iter_mut() {
-            *v = rand::Rng::gen::<f32>(&mut rng) * 2.0 - 1.0;
+            if !have_spare {
+                // Box-Muller: u1 in (0,1) -> radius; u2 in (0,1) -> ANGLE must be scaled to
+                // [0, 2*pi). Using u2 as the angle directly (a bug) made cos/sin always non-negative
+                // (first quadrant only), so the initial noise — and therefore the whole trajectory
+                // and the decoded image — was all-positive and gray.
+                let u1 = rand::Rng::gen::<f32>(&mut rng).max(1e-12);
+                let u2 = rand::Rng::gen::<f32>(&mut rng);
+                let r = (-2.0 * u1.ln()).sqrt();
+                let theta = 2.0 * std::f32::consts::PI * u2;
+                *v = r * theta.cos() * sched.sigma_max;
+                spare = r * theta.sin() * sched.sigma_max;
+                have_spare = true;
+            } else {
+                *v = spare;
+                have_spare = false;
+            }
+        }
+        if let Ok(p) = std::env::var("SDRSC_DUMP_INIT_LATENT") {
+            let bytes: Vec<u8> = latents.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let _ = std::fs::write(p.clone(), bytes);
+            eprintln!("sdrsc: dumped init latent ({}) to {}", latents.len(), p);
         }
         let mut x = Act::from(&[1, 4, h / 8, w / 8], latents);
 
@@ -77,24 +104,21 @@ impl Generator {
         let cfg = opt.cfg_scale;
         let use_cfg = cfg > 1.0 && cond.is_some();
 
-        // ---- schedule ----
-        let sched = scheduler::make_schedule(&opt.schedule, 0.02, opt.steps as usize);
         let pb = ProgressBar::new(opt.steps as u64);
         pb.set_style(ProgressStyle::default_bar()
             .template("{msg} {bar:40.cyan/blue} {pos}/{len} {eta}")
             .unwrap_or_else(|_| ProgressStyle::default_bar()));
         pb.set_message("denoise");
 
-        // denoise loop (DDIM/Euler deterministic path)
+        // denoise loop: eps-prediction Euler (eta = 0), matching the reference
+        // `sample_euler_ancestral`: x0 = x - sigma*eps; x_next = r*x + (1-r)*x0, r = sigma_to/sigma.
         let steps = sched.sigmas.len().saturating_sub(1);
         for i in 0..steps {
             let sigma = sched.sigmas[i];
-            let abar_t = 1.0 / (1.0 + sigma * sigma);
-            let next_sigma = sched.sigmas[i + 1];
-            let abar_next = 1.0 / (1.0 + next_sigma * next_sigma);
-
-            // model call: eps = unet(x, t, ctx)
-            let t_emb_val = abar_t; // the unet's time embedding takes the scalar t; we pass abar as t
+            let sigma_to = sched.sigmas[i + 1];
+            // the UNet's time embedding is fed the integer timestep (0..=999), as in the
+            // reference (get_timestep_from_sigma -> model(x, t)).
+            let t_emb_val = sched.timesteps[i] as f32;
             let mut eps = Act::zeros(&x.dims);
             if std::env::var_os("SDRSC_DEBUG").is_some() {
             }
@@ -102,8 +126,24 @@ impl Generator {
                 Some(e) => Act::from(&[1, e.seq, e.dim], e.data.clone()),
                 None => Act::from(&[1, 1, 1], vec![0.0f32; 1]),
             };
+            // CompVis eps denoiser (denoiser.hpp get_scalings): the UNet receives the INPUT scaled by
+            // c_in = 1/sqrt(sigma^2 + sigma_data^2) (dit.cpp `scaled = x * scaling[2]`), with
+            // sigma_data = 1.0 for SD1/SD2. The output scaling (x0 = x*c_skip + raw*c_out = x - sigma*raw)
+            // is applied below using the ORIGINAL x.
+            let c_in = 1.0f32 / ((sigma * sigma + 1.0f32).sqrt());
+            let mut x_in = Act::from(&x.dims, x.data.par_iter().map(|v| v * c_in).collect());
             let t_fwd = std::time::Instant::now();
-            self.unet.forward(eng, &x, t_emb_val, &ctx_act, &mut eps);
+            self.unet.forward(eng, &x_in, t_emb_val, &ctx_act, &mut eps);
+            if i == 0 {
+                if let Ok(p) = std::env::var("SDRSC_DUMP_EPS0") {
+                    let bytes: Vec<u8> = eps.data.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    let _ = std::fs::write(p.clone(), bytes);
+                }
+                if let Ok(p) = std::env::var("SDRSC_DUMP_XIN0") {
+                    let bytes: Vec<u8> = x_in.data.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    let _ = std::fs::write(p.clone(), bytes);
+                }
+            }
             if std::env::var_os("SDRSC_DEBUG").is_some() {
                 eprintln!("sdrsc: unet forward step {i}: {:?}", t_fwd.elapsed());
             }
@@ -114,26 +154,53 @@ impl Generator {
                 if let Some(u) = uncond.as_ref() {
                     let mut eps_u = Act::zeros(&x.dims);
                     let uncond_act = Act::from(&[1, u.seq, u.dim], u.data.clone());
-                    self.unet.forward(eng, &x, t_emb_val, &uncond_act, &mut eps_u);
+                    self.unet.forward(eng, &x_in, t_emb_val, &uncond_act, &mut eps_u);
                     eps.data.par_iter_mut().zip(eps_u.data.par_iter()).for_each(|(e, ee)| {
                         *e = *ee + cfg * (*e - *ee);
                     });
                 }
             }
 
-            // DDIM update: x0 = (x - sqrt(1-abar) eps)/sqrt(abar); x_next = sqrt(abar_next) x0
-            let st = (1.0 - abar_t).sqrt();
-            let sp = (1.0 - abar_next).sqrt();
-            let at = abar_t.sqrt();
+            if std::env::var_os("SDRSC_DEBUG").is_some() {
+                let s = |v: &[f32]| -> (f32, f32) {
+                    let n = v.len(); let s: f32 = v.iter().map(|x| x * x).sum();
+                    let mx = v.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                    ((s / n as f32).sqrt(), mx)
+                };
+                let (xr, xmx) = s(&x.data);
+                let (er, emx) = s(&eps.data);
+                let cr = match &cond { Some(e) => s(&e.data), _ => (0.0, 0.0) };
+                // correlation between eps and x/sigma: a correct eps model predicts eps ≈ x/sigma,
+                // so corr(eps, x) ≈ 1. ~0 means the UNet is not denoising (broken forward).
+                let dot: f32 = x.data.iter().zip(eps.data.iter()).map(|(a, b)| (*a * *b) as f32).sum();
+                let nx: f32 = x.data.iter().map(|a| (*a * *a) as f32).sum::<f32>().sqrt();
+                let ne: f32 = eps.data.iter().map(|a| (*a * *a) as f32).sum::<f32>().sqrt();
+                let corr = if nx > 0.0 && ne > 0.0 { dot / (nx * ne) } else { 0.0 };
+                eprintln!("sdrsc: step {i} t={} sigma={:.4}: x rms={:.4} max={:.4} | eps rms={:.4} max={:.4} | ctx rms={:.4} | corr(x,eps)={:.4}",
+                    t_emb_val, sigma, xr, xmx, er, emx, cr.0, corr);
+            }
+
+            // Euler step (eta = 0): x0 = x - sigma*eps; x_next = r*x + (1-r)*x0
+            let r = sigma_to / sigma.max(1e-9);
             x.data.par_iter_mut().zip(eps.data.par_iter()).for_each(|(xi, &ei)| {
-                let x0 = (*xi - st * ei) / at;
-                *xi = sp * x0;
+                let x0 = *xi - sigma * ei;
+                *xi = r * *xi + (1.0 - r) * x0;
             });
             pb.set_position((i + 1) as u64);
         }
         pb.finish_and_clear();
+        if std::env::var_os("SDRSC_DEBUG").is_some() {
+            let n = x.data.len(); let s: f32 = x.data.iter().map(|v| v * v).sum();
+            eprintln!("sdrsc: final latent rms={:.4}", (s / n as f32).sqrt());
+        }
 
-        // ---- VAE decode ----
+        if let Ok(p) = std::env::var("SDRSC_DUMP_LATENT") {
+            let bytes: Vec<u8> = x.data.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let _ = std::fs::write(p.clone(), bytes);
+            eprintln!("sdrsc: dumped final latent ({}) to {}", x.data.len(), p);
+        }
+
+        // ---- VAE decode (SD VAE: z / scaling_factor; the decoder's tanh output in [-1,1]) ----
         let scaling = 0.18215f32;
         let mut rgb = Act::zeros(&[1, 3, h, w]);
         self.vae.decode(eng, &x, scaling, &mut rgb);

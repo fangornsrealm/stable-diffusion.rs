@@ -124,38 +124,25 @@ pub fn load_weight(file: &ModelFile, name: &str) -> Result<Weight> {
     if std::env::var_os("SDRSC_DEBUG_WEIGHTS").is_some() {
         eprintln!("sdrsc: load_weight {name}: dims={:?} ty={:?} data.len={}", t.info.dims, t.info.ty, data.len());
     }
-    // torch Linear stores (out, in); the engine's gemm wants (out, in) row-major. The GGUF this
-    // project was built against stores those tables pre-transposed (in, out), so the 2D case
-    // transposes; safetensors checkpoints store the torch layout and must NOT be transposed.
-    // Transposing is only correct when the dims agree with the data (dims[0] * dims[1] == len);
-    // the old code transposed every 2D tensor unconditionally, which for a torch-layout weight
-    // read `data.len() / dims[1]` rows — past the end of the weight (the 7.3G-element "OOM").
-    let transpose = t.info.dims.len() == 2
-        && (t.info.dims[0] as usize) * (t.info.dims[1] as usize) == data.len()
-        && !matches!(file, ModelFile::Safetensors(_));
+    // GGML convention: a Linear weight has ne0 = in-features (the reduction axis) FASTEST and
+    // ne1 = out-features slowest, so the flat buffer is already `(out, in)` row-major with the
+    // in-features contiguous — exactly the layout the engine gemm wants (`w[j * cols + i]`,
+    // rows = out, cols = in). NO transpose. (The old code transposed the data, which turned every
+    // linear into `x @ W` in the (in, out) orientation and corrupted the text encoder, UNet and VAE
+    // alike — the "noise on every backend" root cause.)
+    //
+    // Embedding tables (token/position embedding) follow the same rule: ne0 = dim fastest,
+    // ne1 = vocab/ctx slowest, so flat = row * dim + col and each token row is contiguous.
     let (rows, cols) = match t.info.dims.len() {
         0 => (1, data.len()),
         1 => (1, data.len().max(1)),
-        2 if transpose => (t.info.dims[1] as usize, t.info.dims[0] as usize),
-        2 => (t.info.dims[0] as usize, t.info.dims[1] as usize),
+        2 => (t.info.dims[1] as usize, t.info.dims[0] as usize), // rows = out (ne1), cols = in (ne0)
         _ => {
             let cols = *t.info.dims.last().unwrap() as usize;
             (data.len() / cols, cols)
         }
     };
-    let data = if transpose {
-        let (din, dout) = (t.info.dims[0] as usize, t.info.dims[1] as usize);
-        // Transpose (din, dout) -> (dout, din).
-        let mut out = vec![0.0f32; data.len()];
-        for r in 0..din {
-            for c in 0..dout {
-                out[c * din + r] = data[r * dout + c];
-            }
-        }
-        out
-    } else {
-        data
-    };
+    let data = data;
     if std::env::var_os("SDRSC_DEBUG_WEIGHTS").is_some() {
         eprintln!("sdrsc: weight {name}: -> Weight rows={rows} cols={cols} len={}", data.len());
     }
@@ -211,6 +198,9 @@ pub struct RunContext {
     pub engine: Box<dyn Engine>,
     cond: Option<crate::tensor::Embeddings>,
     uncond: Option<crate::tensor::Embeddings>,
+    /// CLIP text-encoder hidden dim (768 = SD1.x, 1024 = SD2.x). Set when the text
+    /// encoder loads; drives the beta schedule family in the scheduler.
+    clip_dim: Option<usize>,
 }
 
 impl RunContext {
@@ -226,7 +216,13 @@ impl RunContext {
         } else {
             Box::new(CpuEngine)
         };
-        Ok(RunContext { opt, engine, cond: None, uncond: None })
+        Ok(RunContext { opt, engine, cond: None, uncond: None, clip_dim: None })
+    }
+    pub fn set_clip_dim(&mut self, dim: usize) {
+        self.clip_dim = Some(dim);
+    }
+    pub fn clip_dim(&self) -> Option<usize> {
+        self.clip_dim
     }
     pub fn set_cond(&mut self, e: crate::tensor::Embeddings) {
         self.cond = Some(e);

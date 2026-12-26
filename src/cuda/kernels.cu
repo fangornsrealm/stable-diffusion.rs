@@ -155,6 +155,7 @@ extern "C" __global__ void attn(const float* __restrict q, const float* __restri
                                 unsigned long long nh_q, unsigned long long nh_k,
                                 unsigned long long nq, unsigned long long nk, unsigned long long hd,
                                 unsigned long long scale_bits) {
+  // token-major: q/out (nq, nh_q, hd), k/v (nk, nh_k, hd)
   const float scl = __uint_as_float((unsigned)scale_bits);
   const uint t = blockIdx.x;             // query position
   if (t >= nq) return;
@@ -162,13 +163,13 @@ extern "C" __global__ void attn(const float* __restrict q, const float* __restri
   const float ninf = -__int_as_float(0x7f800000);
   for (uint h = 0; h < nh_q; h++) {
     const uint kvh = h * nh_k / nh_q;
+    const size_t qoff = ((size_t)t * nh_q + h) * hd;
     // pass 1: max
     float m = ninf;
     for (uint p = tid; p < nk; p += blockDim.x) {
       float s = 0.0f;
-      const float* __restrict qrow = q + ((size_t)h * nq + t) * hd;
-      const float* __restrict krow = k + ((size_t)kvh * nk + p) * hd;
-      for (uint d = 0; d < hd; d++) s += qrow[d] * krow[d];
+      const float* __restrict krow = k + ((size_t)p * nh_k + kvh) * hd;
+      for (uint d = 0; d < hd; d++) s += q[qoff + d] * krow[d];
       m = fmaxf(m, s * scl);
     }
     m = block_max_(m);
@@ -176,9 +177,8 @@ extern "C" __global__ void attn(const float* __restrict q, const float* __restri
     float l = 0.0f;
     for (uint p = tid; p < nk; p += blockDim.x) {
       float s = 0.0f;
-      const float* __restrict qrow = q + ((size_t)h * nq + t) * hd;
-      const float* __restrict krow = k + ((size_t)kvh * nk + p) * hd;
-      for (uint d = 0; d < hd; d++) s += qrow[d] * krow[d];
+      const float* __restrict krow = k + ((size_t)p * nh_k + kvh) * hd;
+      for (uint d = 0; d < hd; d++) s += q[qoff + d] * krow[d];
       l += expf(s * scl - m);
     }
     l = block_sum_(l);
@@ -186,14 +186,14 @@ extern "C" __global__ void attn(const float* __restrict q, const float* __restri
     // pass 3: weighted V accumulate, dims strided over the block
     for (uint d = tid; d < hd; d += blockDim.x) {
       float acc = 0.0f;
-      const float* __restrict qrow = q + ((size_t)h * nq + t) * hd;
       for (uint p = 0; p < nk; p++) {
-        const float* __restrict krow = k + ((size_t)kvh * nk + p) * hd;
+        const float* __restrict krow = k + ((size_t)p * nh_k + kvh) * hd;
         float s = 0.0f;
-        for (uint dd = 0; dd < hd; dd++) s += qrow[dd] * krow[dd];
-        acc += expf(s * scl - m) * rl * v[((size_t)kvh * nk + p) * hd + d];
+        for (uint dd = 0; dd < hd; dd++) s += q[qoff + dd] * krow[dd];
+        const float* __restrict vrow = v + ((size_t)p * nh_k + kvh) * hd;
+        acc += expf(s * scl - m) * rl * vrow[d];
       }
-      out[((size_t)h * nq + t) * hd + d] = acc;
+      out[((size_t)t * nh_q + h) * hd + d] = acc;
     }
   }
 }

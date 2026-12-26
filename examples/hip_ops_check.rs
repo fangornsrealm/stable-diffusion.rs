@@ -80,18 +80,18 @@ fn main() -> anyhow::Result<()> {
         assert!(err < 1e-4, "lincomb mismatch");
     }
 
-    // ---- attention: (b, nhq, nq, hd) vs (b, nhk, nk, hd), GQA + non-causal softmax ----
-    for (nhq, nhk, nq, nk, hd) in [(8usize, 8usize, 16usize, 16usize, 64usize), (8, 2, 20, 20, 40), (1, 1, 5, 7, 32)] {
+    // ---- attention: token-major (b, nq, nhq, hd) vs (b, nk, nhk, hd), GQA + non-causal softmax ----
+    for (nq, nk, nhq, nhk, hd) in [(16usize, 16usize, 8usize, 8usize, 64usize), (20, 20, 8, 2, 40), (5, 7, 1, 1, 32)] {
         let b = 1usize;
-        let q = Act::from(&[b, nhq, nq, hd], (0..b * nhq * nq * hd).map(|i| ((i * 31) % 251) as f32 / 128.0 - 1.0).collect());
-        let k = Act::from(&[b, nhk, nk, hd], (0..b * nhk * nk * hd).map(|i| ((i * 57) % 199) as f32 / 64.0 - 1.0).collect());
-        let v = Act::from(&[b, nhk, nk, hd], (0..b * nhk * nk * hd).map(|i| ((i * 97) % 193) as f32 / 64.0 - 1.0).collect());
-        let mut c = Act::zeros(&[b, nhq, nq, hd]);
-        let mut g = Act::zeros(&[b, nhq, nq, hd]);
+        let q = Act::from(&[b, nq, nhq, hd], (0..b * nq * nhq * hd).map(|i| ((i * 31) % 251) as f32 / 128.0 - 1.0).collect());
+        let k = Act::from(&[b, nk, nhk, hd], (0..b * nk * nhk * hd).map(|i| ((i * 57) % 199) as f32 / 64.0 - 1.0).collect());
+        let v = Act::from(&[b, nk, nhk, hd], (0..b * nk * nhk * hd).map(|i| ((i * 97) % 193) as f32 / 64.0 - 1.0).collect());
+        let mut c = Act::zeros(&[b, nq, nhq, hd]);
+        let mut g = Act::zeros(&[b, nq, nhq, hd]);
         cpu.attention(&q, &k, &v, &mut c);
         eng.attention(&q, &k, &v, &mut g);
         let err = c.data.iter().zip(g.data.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-        println!("attention ({nhq},{nhk},{nq},{nk},{hd}) max abs err: {err:.3e}");
+        println!("attention (nq={nq}, nk={nk}, nhq={nhq}, nhk={nhk}, hd={hd}) max abs err: {err:.3e}");
         assert!(err < 1e-4, "attention mismatch");
     }
 
