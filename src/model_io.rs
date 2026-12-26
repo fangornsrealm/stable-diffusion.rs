@@ -92,6 +92,13 @@ pub fn bf16_to_f32(b: u16) -> f32 {
 /// resident-cache key). Weights are loaded once per run, so usize is plenty.
 static WEIGHT_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
 
+/// The next unique weight id. The CUDA engine's resident weight cache is keyed by `Weight::id`, so
+/// EVERY distinct weight must get its own id — two weights sharing an id share one device buffer,
+/// and a larger gemm then reads past the smaller buffer (CUDA_ERROR_ILLEGAL_ADDRESS).
+pub fn next_weight_id() -> usize {
+    WEIGHT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn load_weight_raw(file: &ModelFile, name: &str) -> Result<Weight> {
     let t = file.require(name)?;
     let data = to_f32(&t)?;

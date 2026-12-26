@@ -62,6 +62,10 @@ impl Weight {
 /// Backend trait: all tensor math the diffusion pipeline needs.
 pub trait Engine: Send + Sync {
     fn name(&self) -> &str;
+    /// The CUDA engine behind this backend, if any (debug/profiling hooks). Default: none.
+    fn as_any_cuda(&self) -> Option<&CudaEngine> {
+        None
+    }
     /// out (..., n) = x (..., k) @ w^T + bias, w stored (n, k).
     fn gemm(&self, x: &Act, w: &Weight, bias: Option<&Act>, out: &mut Act);
     /// Elementwise: out = gelu_tanh(x)
@@ -86,10 +90,8 @@ pub fn ceil_div(a: usize, b: usize) -> usize { a.div_ceil(b) }
 #[derive(Default)]
 pub struct CpuEngine;
 
-impl Engine for CpuEngine {
-    fn name(&self) -> &str { "cpu" }
-
-    fn gemm(&self, x: &Act, w: &Weight, bias: Option<&Act>, out: &mut Act) {
+impl CpuEngine {
+    fn cpu_gemm_impl(&self, x: &Act, w: &Weight, bias: Option<&Act>, out: &mut Act) {
         let (m, k, n) = (x.dims[x.dims.len() - 2], x.dims[x.dims.len() - 1], w.rows);
         if std::env::var_os("SDRSC_DEBUG").is_some() {
         }
@@ -119,6 +121,25 @@ impl Engine for CpuEngine {
             }
             *o = acc;
         });
+    }
+}
+
+impl Engine for CpuEngine {
+    fn name(&self) -> &str { "cpu" }
+
+    fn gemm(&self, x: &Act, w: &Weight, bias: Option<&Act>, out: &mut Act) {
+        let t0 = std::time::Instant::now();
+        self.cpu_gemm_impl(x, w, bias, out);
+        if std::env::var_os("SDRSC_DEBUG").is_some() {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static NS: AtomicU64 = AtomicU64::new(0);
+            static CNT: AtomicU64 = AtomicU64::new(0);
+            let n = CNT.fetch_add(1, Ordering::Relaxed) + 1;
+            NS.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            if n <= 8 || n % 500 == 0 {
+                eprintln!("sdrsc: cpu gemm x{n} {:?} x.dims={:?} w.rows={} w.cols={}", t0.elapsed(), x.dims, w.rows, w.cols);
+            }
+        }
     }
 
     fn gelu(&self, x: &Act, out: &mut Act) {
@@ -257,10 +278,6 @@ impl Engine for L0Engine {
     }
 
     fn gemm(&self, x: &Act, w: &Weight, bias: Option<&Act>, out: &mut Act) {
-        if std::env::var_os("SDRSC_CUDA_DEBUG").is_some() {
-            eprintln!("sdrsc: CudaEngine::gemm x.dims={:?} x.len={} w.rows={} w.cols={} w.len={} bias={}",
-                x.dims, x.len(), w.rows, w.cols, w.data.len(), bias.map(|b| b.len()).unwrap_or(0));
-        }
         if self.is_wedged() {
             return CpuEngine.gemm(x, w, bias, out);
         }
@@ -286,6 +303,7 @@ impl Engine for L0Engine {
         if self.is_wedged() {
             return CpuEngine.gelu(x, out);
         }
+        let t0 = std::time::Instant::now();
         let res = self.run1("gelu", &[&x.data], &[], out.data.len(), ceil_div(out.data.len(), 256));
         if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.gelu(x, out); }
     }
@@ -294,6 +312,7 @@ impl Engine for L0Engine {
         if self.is_wedged() {
             return CpuEngine.silu(x, out);
         }
+        let t0 = std::time::Instant::now();
         let res = self.run1("silu_k", &[&x.data], &[], out.data.len(), ceil_div(out.data.len(), 256));
         if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.silu(x, out); }
     }
@@ -302,6 +321,7 @@ impl Engine for L0Engine {
         if self.is_wedged() {
             return CpuEngine.silu_mul(a, b, out);
         }
+        let t0 = std::time::Instant::now();
         let res = self.run1("silu_mul_k", &[&a.data, &b.data], &[out.data.len() as u64],
                             out.data.len(), ceil_div(out.data.len(), 256));
         if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.silu_mul(a, b, out); }
@@ -313,6 +333,7 @@ impl Engine for L0Engine {
         }
         let cols = *x.dims.last().unwrap();
         let rows = x.len() / cols;
+        let t0 = std::time::Instant::now();
         let res = self.run1("norm_rows", &[&x.data], &[rows as u64, cols as u64, eps.to_bits() as u64],
                             out.data.len(), rows);
         if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.norm_rows(x, eps, out); }
@@ -349,15 +370,37 @@ pub struct CudaEngine {
     /// weight once and keeps it on the card; without this every gemm paid a full weight upload (the
     /// 49408x768 text-encoder matrix is 151 MB per call — minutes per image).
     weights: std::sync::Mutex<std::collections::HashMap<usize, cudarc::driver::CudaSlice<f32>>>,
+    /// Per-op timing (SDRSC_CUDA_DEBUG): calls and total time per kernel name.
+    timing: std::sync::Mutex<std::collections::HashMap<&'static str, (u64, std::time::Duration)>>,
 }
 
 impl CudaEngine {
+    fn timed(&self, name: &'static str, d: std::time::Duration) {
+        if std::env::var_os("SDRSC_CUDA_DEBUG").is_none() {
+            return;
+        }
+        let mut t = self.timing.lock().unwrap();
+        let e = t.entry(name).or_insert((0, std::time::Duration::ZERO));
+        e.0 += 1;
+        e.1 += d;
+    }
+    #[allow(dead_code)]
+    fn dump_timing(&self) {
+        let t = self.timing.lock().unwrap();
+        let mut v: Vec<_> = t.iter().map(|(k, (n, d))| (*k, *n, d.as_secs_f64())).collect();
+        v.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap());
+        for (k, n, s) in v {
+            eprintln!("sdrsc: cuda timing {k}: {n} calls, {s:.3}s total");
+        }
+    }
+
     pub fn new(device: usize) -> Result<Self> {
         let cu = crate::cuda::Cuda::new(device)?;
         Ok(CudaEngine {
             cu,
             wedged: std::sync::atomic::AtomicBool::new(false),
             weights: std::sync::Mutex::new(std::collections::HashMap::new()),
+            timing: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
     /// Wrap an already-built CUDA context (used by the parity-check example).
@@ -366,7 +409,28 @@ impl CudaEngine {
             cu,
             wedged: std::sync::atomic::AtomicBool::new(false),
             weights: std::sync::Mutex::new(std::collections::HashMap::new()),
+            timing: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
+    }
+
+    /// Debug: the resident device copy of `w` (uploads it if needed).
+    pub fn debug_weight_buf(&self, w: &Weight) -> Option<cudarc::driver::CudaSlice<f32>> {
+        self.weight_buf(w)
+    }
+    /// Debug: download a device buffer to the host.
+    pub fn debug_download(&self, b: &cudarc::driver::CudaSlice<f32>) -> Vec<f32> {
+        let mut h = vec![0.0f32; b.len()];
+        let _ = self.cu.memcpy_dtoh_pub(b, &mut h);
+        h
+    }
+    /// Debug: run the gemm kernel once on the given host operands and download every buffer.
+    pub fn debug_gemm_dump(&self, x: &Act, w: &Weight, bias: Option<&Act>, out_len: usize) -> anyhow::Result<Vec<Vec<f32>>> {
+        let bias_data: Vec<f32> = match bias { Some(b) => b.data.clone(), None => vec![0.0] };
+        let has_bias = if bias.is_some() { 1 } else { 0 };
+        let m = x.dims[x.dims.len() - 2];
+        let n = w.rows;
+        let k = x.dims[x.dims.len() - 1];
+        self.cu.run1_dump("gemm", &[&x.data, &bias_data], &[m as u64, n as u64, k as u64, has_bias], out_len, ceil_div(m, 8) as u32, 256)
     }
 
     /// The resident device copy of `w`, uploading it on first use. Keyed by the weight's identity
@@ -416,6 +480,9 @@ impl Engine for CudaEngine {
     fn name(&self) -> &str {
         if self.is_wedged() { "cpu (cuda wedged)" } else { /* name lives behind an Arc; keep it short */ "cuda" }
     }
+    fn as_any_cuda(&self) -> Option<&CudaEngine> {
+        Some(self)
+    }
 
     fn gemm(&self, x: &Act, w: &Weight, bias: Option<&Act>, out: &mut Act) {
         if self.is_wedged() {
@@ -436,15 +503,31 @@ impl Engine for CudaEngine {
             None => vec![0.0],
         };
         let has_bias = if bias.is_some() { 1 } else { 0 };
-        let res = match self.cu.run1_with_bufs("gemm", &[&x.data, &bias_data], Some(&w_buf),
+        if std::env::var_os("SDRSC_CUDA_SHAPES").is_some() {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let call = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            eprintln!("sdrsc: cuda gemm #{call}: m={m} k={} n={n} w.id={} w.len={} bias={} out={}", x.dims[x.dims.len()-1], w.id, w.data.len(), bias.map(|b| b.data.len()).unwrap_or(0), out.data.len());
+        }
+        let t0 = std::time::Instant::now();
+        // The kernel's pointer order is (x, w, bias): the resident weight goes in the middle.
+        let args = [
+            crate::cuda::Arg::Host(&x.data),
+            crate::cuda::Arg::Resident(&w_buf),
+            crate::cuda::Arg::Host(&bias_data),
+        ];
+        let res = match self.cu.run1_with_bufs("gemm", &args,
                                            &[m as u64, n as u64, x.dims[x.dims.len() - 1] as u64, has_bias],
                                            out.data.len(), ceil_div(m, 8) as u32, 256) {
             Ok(r) => r,
-            Err(_) => {
+            Err(e) => {
+                if std::env::var_os("SDRSC_CUDA_DEBUG").is_some() {
+                    eprintln!("sdrsc: cuda gemm failed: {e:?}");
+                }
                 self.set_wedged();
                 return CpuEngine.gemm(x, w, bias, out);
             }
         };
+        self.timed("gemm", t0.elapsed());
         if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.gemm(x, w, bias, out); }
     }
 
@@ -489,6 +572,7 @@ impl Engine for CudaEngine {
         if self.is_wedged() {
             return CpuEngine.lincomb(a, x, b, z, out);
         }
+        let t0 = std::time::Instant::now();
         let res = self.run1("lincomb", &[&x.data, &z.data],
                             &[out.data.len() as u64, a.to_bits() as u64, b.to_bits() as u64],
                             out.data.len(), ceil_div(out.data.len(), 256) as u32);
@@ -502,9 +586,11 @@ impl Engine for CudaEngine {
         let (b, nhq, nq, hd) = (q.dims[0], q.dims[1], q.dims[2], q.dims[3]);
         let (nhk, nk) = (k.dims[1], k.dims[2]);
         let scale = 1.0 / (hd as f32).sqrt();
+        let t0 = std::time::Instant::now();
         let res = self.run1("attn", &[&q.data, &k.data, &v.data],
                             &[nhq as u64, nhk as u64, nq as u64, nk as u64, hd as u64, scale.to_bits() as u64],
                             out.data.len(), (b * nq) as u32);
+        self.timed("attn", t0.elapsed());
         if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.attention(q, k, v, out); }
     }
 }

@@ -25,6 +25,14 @@ use std::sync::Arc;
 
 pub mod nvrtc;
 
+/// One pointer argument of a kernel launch: a host slice (uploaded per call) or a resident device
+/// buffer (borrowed, e.g. the weight cache). The order of these in `run1_with_bufs`'s `args` is the
+/// kernel's declared pointer-argument order.
+pub enum Arg<'a> {
+    Host(&'a [f32]),
+    Resident(&'a CudaSlice<f32>),
+}
+
 /// The kernels loaded from the module, by name.
 const KERNELS: [&str; 7] = ["gemm", "gelu", "silu_k", "silu_mul_k", "norm_rows", "lincomb", "attn"];
 
@@ -125,6 +133,56 @@ impl Cuda {
         }
     }
 
+    /// Debug: device -> host copy.
+    pub fn memcpy_dtoh_pub(&self, src: &CudaSlice<f32>, dst: &mut [f32]) -> Result<()> {
+        self.0.ctx.bind_to_thread()?;
+        self.0.stream.memcpy_dtoh(src, dst)?;
+        self.0.stream.synchronize()?;
+        Ok(())
+    }
+
+    /// Debug: run one kernel and download every buffer (inputs + output), in argument order.
+    pub fn run1_dump(
+        &self,
+        kernel: &'static str,
+        ins: &[&[f32]],
+        scalars: &[u64],
+        out_len: usize,
+        grid: u32,
+        block: u32,
+    ) -> Result<Vec<Vec<f32>>> {
+        ensure!(!self.is_wedged(), "{kernel}: device wedged");
+        self.0.ctx.bind_to_thread()?;
+        let mut staged: Vec<CudaSlice<f32>> = Vec::with_capacity(ins.len() + 1);
+        for d in ins {
+            staged.push(self.0.stream.clone_htod(d.as_ref())?);
+        }
+        let out = self.0.stream.alloc_zeros::<f32>(out_len)?;
+        let mut b = self.0.stream.launch_builder(self.f(kernel));
+        for s in &staged {
+            b.arg(s);
+        }
+        b.arg(&out);
+        for s in scalars {
+            b.arg(&*s);
+        }
+        let cfg = LaunchConfig { grid_dim: (grid.max(1), 1, 1), block_dim: (block.max(32), 1, 1), shared_mem_bytes: 0 };
+        unsafe {
+            b.launch(cfg)?;
+        }
+        self.0.stream.synchronize()?;
+        let mut res = Vec::with_capacity(staged.len() + 1);
+        for s in &staged {
+            let mut h = vec![0.0f32; s.len()];
+            self.0.stream.memcpy_dtoh(s, &mut h)?;
+            res.push(h);
+        }
+        let mut h = vec![0.0f32; out_len];
+        self.0.stream.memcpy_dtoh(&out, &mut h)?;
+        res.push(h);
+        Ok(res)
+    }
+
     /// Upload an f32 slice to the device and keep the copy (the resident weight cache of the engine).
     pub fn upload_f32(&self, data: &[f32]) -> Result<CudaSlice<f32>> {
         self.0.ctx.bind_to_thread()?;
@@ -151,17 +209,14 @@ impl Cuda {
         &self.0.ctx
     }
 
-    /// Upload one operand, launch, download the result — the mirror of L0Engine::run1. Every operand and
-    /// the output are staged as `CudaSlice<f32>`s on the one stream; the scalars go as u64 words in the
-    /// order the kernels declare them.
-    /// Like `run1`, but one operand is a resident device buffer (the engine's weight cache) instead of
-    /// a host slice: ` resident` is inserted into the argument list at the position the kernel expects
-    /// (for `gemm` the operands are x, w, bias — pass `Some(w)` as the second operand).
+    /// Like `run1`, but the pointer arguments are given explicitly in the kernel's declared order:
+    /// each is either `Arg::Host` (a host slice, uploaded per call) or `Arg::Resident` (a device
+    /// buffer, borrowed — e.g. the engine's weight cache). The output buffer is appended after them,
+    /// then the u64 scalars — matching kernels.cu's signatures.
     pub(crate) fn run1_with_bufs(
         &self,
         kernel: &'static str,
-        ins: &[&[f32]],
-        resident: Option<&CudaSlice<f32>>,
+        args: &[Arg<'_>],
         scalars: &[u64],
         out_len: usize,
         grid: u32,
@@ -170,21 +225,26 @@ impl Cuda {
         ensure!(!self.is_wedged(), "{kernel}: device wedged");
         ensure!(out_len > 0, "{kernel}: empty output");
         self.0.ctx.bind_to_thread()?;
-        // Stage the host operands; the resident buffer is borrowed, not copied.
-        let mut staged: Vec<CudaSlice<f32>> = Vec::with_capacity(ins.len());
-        for d in ins {
-            staged.push(self.0.stream.clone_htod(d.as_ref()).with_context(|| format!("{kernel}: upload"))?);
+        // Stage the host operands; the resident buffers are borrowed, not copied.
+        let mut staged: Vec<CudaSlice<f32>> = Vec::new();
+        for a in args {
+            if let Arg::Host(d) = a {
+                staged.push(self.0.stream.clone_htod(d.as_ref()).with_context(|| format!("{kernel}: upload"))?);
+            }
         }
         let out = self.0.stream.alloc_zeros::<f32>(out_len).with_context(|| format!("{kernel}: alloc out"))?;
-        // The kernel's argument order: host operands, then the resident weight, then the output.
-        // (kernels.cu declares gemm(x, w, bias, out, m, n, k, has_bias); the host operands here are
-        // (x, bias) — the resident weight goes between them, matching the kernel's order.)
         let mut b = self.0.stream.launch_builder(self.f(kernel));
-        for s in &staged {
-            b.arg(s);
-        }
-        if let Some(w) = resident {
-            b.arg(w);
+        let mut si = 0;
+        for a in args {
+            match a {
+                Arg::Host(_) => {
+                    b.arg(&staged[si]);
+                    si += 1;
+                }
+                Arg::Resident(r) => {
+                    b.arg(*r);
+                }
+            }
         }
         b.arg(&out);
         for s in scalars {
@@ -218,7 +278,8 @@ impl Cuda {
             let ins_lens: Vec<usize> = ins.iter().map(|d| d.len()).collect();
             eprintln!("sdrsc: cuda run1 {kernel}: ins={ins_lens:?} scalars={scalars:?} out={out_len} grid={grid} block={block}");
             for (i, d) in ins.iter().enumerate() {
-                eprintln!("sdrsc:   ins[{i}] ptr={:p} len={} cap={} first={:?}", d.as_ptr(), d.len(), d.len().min(4), d.first().copied());
+                let nan = d.iter().filter(|v| v.is_nan()).count();
+                eprintln!("sdrsc:   ins[{i}] ptr={:p} len={} nans={}/{} first4={:?}", d.as_ptr(), d.len(), nan, d.len(), &d[..4.min(d.len())]);
             }
             if ins_lens.iter().any(|&l| l > 100_000_000) {
                 eprintln!("sdrsc: cuda run1 {kernel} HUGE: backtrace:", );

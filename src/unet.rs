@@ -68,7 +68,7 @@ impl Conv2d {
         } else {
             vec![0.0; out_c]
         };
-        Ok(Conv2d { w: Weight { rows: out_c, cols: in_c * k2, data: w, id: 0 }, b, in_c, out_c, k: kh, stride })
+        Ok(Conv2d { w: Weight { rows: out_c, cols: in_c * k2, data: w, id: crate::model_io::next_weight_id() }, b, in_c, out_c, k: kh, stride })
     }
 
     /// Forward: x (B, in_c, H, W) -> out (B, out_c, H', W'). Bias folded host-side.
@@ -110,28 +110,15 @@ impl Conv2d {
                     }
                 }
             });
-        // gemm + bias (guarded against short weight tensors)
-        let w_rows = self.w.data.len() / cols;
-        let cols_len = cols_t.data.len();
-        out.data.par_chunks_mut(self.out_c).enumerate().for_each(|(r, oc_slice)| {
-            let xs = (r * cols).min(cols_len);
-            let xe = (xs + cols).min(cols_len);
-            let xr = &cols_t.data[xs..xe];
-            for oc in 0..self.out_c.min(w_rows) {
-                let ws = (oc * cols).min(self.w.data.len());
-                let we = (ws + cols).min(self.w.data.len());
-                let wr = &self.w.data[ws..we];
-                let mut acc = self.b.get(oc).copied().unwrap_or(0.0);
-                let n_i = xr.len().min(wr.len());
-                for i in 0..n_i {
-                    acc += xr[i] * wr[i];
-                }
-                if oc < oc_slice.len() {
-                    oc_slice[oc] = acc;
-                }
-            }
-        });
-        let _ = eng; // the host path above is used for now; the L0 gemm kernel plugs in here later
+        // gemm + bias through the engine (rows, cols) @ (out_c, cols)^T + bias. The weight is stored
+        // (out_c, in_c*k*k) row-major, i.e. exactly the (n, k) layout the engine's gemm wants.
+        let w = crate::ops::Weight { rows: self.out_c, cols, data: self.w.data.clone(), id: self.w.id };
+        let bias = if self.b.is_empty() {
+            None
+        } else {
+            Some(crate::ops::Act::from(&[1, self.out_c], self.b.clone()))
+        };
+        eng.gemm(&cols_t, &w, bias.as_ref(), out);
         let _ = (oh, ow);
     }
 }

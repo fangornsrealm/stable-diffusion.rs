@@ -102,7 +102,11 @@ impl Generator {
                 Some(e) => Act::from(&[1, e.seq, e.dim], e.data.clone()),
                 None => Act::from(&[1, 1, 1], vec![0.0f32; 1]),
             };
+            let t_fwd = std::time::Instant::now();
             self.unet.forward(eng, &x, t_emb_val, &ctx_act, &mut eps);
+            if std::env::var_os("SDRSC_DEBUG").is_some() {
+                eprintln!("sdrsc: unet forward step {i}: {:?}", t_fwd.elapsed());
+            }
 
             // CFG: eps = eps_uncond + cfg * (eps_cond - eps_uncond). use_cfg already requires
             // cond.is_some(); guard uncond too (it may be absent even when cfg > 1).

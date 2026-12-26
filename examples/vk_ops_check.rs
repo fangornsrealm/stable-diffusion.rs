@@ -9,7 +9,7 @@ fn main() -> anyhow::Result<()> {
     // ---- gemm: (m,k) @ (n,k)^T + bias ----
     let (m, k, n) = (37usize, 64usize, 101usize);
     let x = Act::from(&[1, m, k], (0..m * k).map(|i| ((i * 37) % 251) as f32 / 128.0 - 1.0).collect());
-    let w = Weight { rows: n, cols: k, data: (0..n * k).map(|i| ((i * 91) % 199) as f32 / 64.0 - 1.0).collect() };
+    let w = Weight { rows: n, cols: k, id: 0, data: (0..n * k).map(|i| ((i * 91) % 199) as f32 / 64.0 - 1.0).collect() };
     let bias = Act::from(&[1, n], (0..n).map(|i| (i % 17) as f32 / 8.0).collect());
     let mut o1 = Act::zeros(&[1, m, n]);
     let mut o2 = Act::zeros(&[1, m, n]);
@@ -22,7 +22,7 @@ fn main() -> anyhow::Result<()> {
     // The vk gemm now writes all rows but the VALUES differ. Check whether the vk output equals the cpu
     // output with x and w swapped (i.e. the kernel computes x @ w instead of x @ w^T).
     let mut o6 = Act::zeros(&[1, m, n]);
-    let wt2 = Weight { rows: k, cols: n, data: w.data.clone() };
+    let wt2 = Weight { rows: k, cols: n, id: 0, data: w.data.clone() };
     cpu.gemm(&x, &wt2, Some(&bias), &mut o6);
     let err = o6.data.iter().zip(o2.data.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     println!("vk vs cpu(w as (k,n)) max err: {err:.3e}");
@@ -82,7 +82,7 @@ fn main() -> anyhow::Result<()> {
     // out should be 6. Run the vk gemm on that.
     {
         let x1 = Act::from(&[1, 1, 1], vec![2.0f32]);
-        let w1 = Weight { rows: 1, cols: 1, data: vec![3.0f32] };
+        let w1 = Weight { rows: 1, cols: 1, id: 0, data: vec![3.0f32] };
         let mut o = Act::zeros(&[1, 1, 1]);
         vk.gemm(&x1, &w1, None, &mut o);
         println!("tiny gemm: vk={:?} (expect [6])", o.data);
@@ -90,7 +90,7 @@ fn main() -> anyhow::Result<()> {
     // And m=1, k=4, n=1: x=[1,1,1,1], w=[1,1,1,1] -> out=4.
     {
         let x1 = Act::from(&[1, 1, 4], vec![1.0f32; 4]);
-        let w1 = Weight { rows: 1, cols: 4, data: vec![1.0f32; 4] };
+        let w1 = Weight { rows: 1, cols: 4, id: 0, data: vec![1.0f32; 4] };
         let mut o = Act::zeros(&[1, 1, 1]);
         vk.gemm(&x1, &w1, None, &mut o);
         println!("tiny gemm k=4: vk={:?} (expect [4])", o.data);
@@ -127,7 +127,7 @@ fn main() -> anyhow::Result<()> {
     // The vk gemm now writes all rows but the VALUES differ. Check whether the vk output equals the cpu
     // output with x and w swapped (i.e. the kernel computes x @ w instead of x @ w^T).
     let mut o6 = Act::zeros(&[1, m, n]);
-    let wt2 = Weight { rows: k, cols: n, data: w.data.clone() };
+    let wt2 = Weight { rows: k, cols: n, id: 0, data: w.data.clone() };
     cpu.gemm(&x, &wt2, Some(&bias), &mut o6);
     let err = o6.data.iter().zip(o2.data.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
     println!("vk vs cpu(w as (k,n)) max err: {err:.3e}");
@@ -187,7 +187,7 @@ fn main() -> anyhow::Result<()> {
     // out should be 6. Run the vk gemm on that.
     {
         let x1 = Act::from(&[1, 1, 1], vec![2.0f32]);
-        let w1 = Weight { rows: 1, cols: 1, data: vec![3.0f32] };
+        let w1 = Weight { rows: 1, cols: 1, id: 0, data: vec![3.0f32] };
         let mut o = Act::zeros(&[1, 1, 1]);
         vk.gemm(&x1, &w1, None, &mut o);
         println!("tiny gemm: vk={:?} (expect [6])", o.data);
@@ -195,7 +195,7 @@ fn main() -> anyhow::Result<()> {
     // And m=1, k=4, n=1: x=[1,1,1,1], w=[1,1,1,1] -> out=4.
     {
         let x1 = Act::from(&[1, 1, 4], vec![1.0f32; 4]);
-        let w1 = Weight { rows: 1, cols: 4, data: vec![1.0f32; 4] };
+        let w1 = Weight { rows: 1, cols: 4, id: 0, data: vec![1.0f32; 4] };
         let mut o = Act::zeros(&[1, 1, 1]);
         vk.gemm(&x1, &w1, None, &mut o);
         println!("tiny gemm k=4: vk={:?} (expect [4])", o.data);
@@ -245,7 +245,7 @@ fn main() -> anyhow::Result<()> {
     println!("vk vs cpu(x transposed) max err: {err:.3e}");
     // The vk gemm output looks structured (rows of increasing magnitude). Check whether it equals
     // cpu gemm with w NOT transposed (i.e. w treated as (k,n) instead of (n,k)).
-    let wt = Weight { rows: k, cols: n, data: w.data.clone() };
+    let wt = Weight { rows: k, cols: n, id: 0, data: w.data.clone() };
     let mut o4 = Act::zeros(&[1, m, n]);
     cpu.gemm(&x, &wt, Some(&bias), &mut o4);
     let err = o4.data.iter().zip(o2.data.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
@@ -319,7 +319,7 @@ fn main() -> anyhow::Result<()> {
     // Simplest bisect: m=1, k=2, n=1. x=[a,b], w=[c,d]. Expected out = a*c + b*d.
     {
         let x1 = Act::from(&[1, 1, 2], vec![2.0f32, 3.0]);
-        let w1 = Weight { rows: 1, cols: 2, data: vec![5.0f32, 7.0] };
+        let w1 = Weight { rows: 1, cols: 2, id: 0, data: vec![5.0f32, 7.0] };
         let mut o = Act::zeros(&[1, 1, 1]);
         vk.gemm(&x1, &w1, None, &mut o);
         println!("tiny gemm k=2: vk={:?} (expect [31])", o.data);
@@ -353,7 +353,7 @@ fn main() -> anyhow::Result<()> {
     // m=1, k=64, n=1: x=[1;64], w=[1;64] -> 64.
     {
         let x1 = Act::from(&[1, 1, 64], vec![1.0f32; 64]);
-        let w1 = Weight { rows: 1, cols: 64, data: vec![1.0f32; 64] };
+        let w1 = Weight { rows: 1, cols: 64, id: 0, data: vec![1.0f32; 64] };
         let mut o = Act::zeros(&[1, 1, 1]);
         vk.gemm(&x1, &w1, None, &mut o);
         println!("tiny gemm k=64: vk={:?} (expect [64])", o.data);
@@ -361,7 +361,7 @@ fn main() -> anyhow::Result<()> {
     // m=8, k=64, n=1: x rows all [1;64], w=[1;64] -> each row 64.
     {
         let x1 = Act::from(&[1, 8, 64], vec![1.0f32; 8*64]);
-        let w1 = Weight { rows: 1, cols: 64, data: vec![1.0f32; 64] };
+        let w1 = Weight { rows: 1, cols: 64, id: 0, data: vec![1.0f32; 64] };
         let mut o = Act::zeros(&[1, 8, 1]);
         o.data.resize(24, 0.0);
         vk.gemm(&x1, &w1, None, &mut o);
@@ -2604,7 +2604,7 @@ fn main() -> anyhow::Result<()> {
     println!("(dumping the gemm tile)");
     {
         let x1 = Act::from(&[1, 8, 64], vec![1.0f32; 8*64]);
-        let w1 = Weight { rows: 1, cols: 64, data: vec![1.0f32; 64] };
+        let w1 = Weight { rows: 1, cols: 64, id: 0, data: vec![1.0f32; 64] };
         let mut o = Act::zeros(&[1, 8, 1]);
         o.data.resize(8 + 8, 0.0);
         vk.gemm(&x1, &w1, None, &mut o);

@@ -15,7 +15,7 @@ fn main() -> anyhow::Result<()> {
     // ---- gemm: (m,k) @ (n,k)^T + bias ----
     let (m, k, n) = (37usize, 64usize, 101usize);
     let x = Act::from(&[1, m, k], (0..m * k).map(|i| ((i * 37) % 251) as f32 / 128.0 - 1.0).collect());
-    let w = Weight { rows: n, cols: k, data: (0..n * k).map(|i| ((i * 91) % 199) as f32 / 64.0 - 1.0).collect() };
+    let w = Weight { rows: n, cols: k, id: 0, data: (0..n * k).map(|i| ((i * 91) % 199) as f32 / 64.0 - 1.0).collect() };
     let bias = Act::from(&[1, n], (0..n).map(|i| (i % 17) as f32 / 8.0).collect());
     let mut o1 = Act::zeros(&[1, m, n]);
     let mut o2 = Act::zeros(&[1, m, n]);

@@ -125,19 +125,20 @@ extern "C" __global__ void gemm(const float* __restrict x, const float* __restri
     float acc = 0.0f;
     const uint j = j0 + jj;
     const uint r = r0 + rr;
-    // The barriers must be hit by every thread of the block (a divergent barrier is UB): the `j < n`
-    // guard moves inside, around only the accumulation.
-    for (uint k0 = 0; k0 < k; k0 += 64u) {
-      const uint kn = k - k0 < 64u ? (uint)(k - k0) : 64u;
-      __syncthreads();
-      for (uint i = tid; i < GEMM_R * kn; i += 256u) {
-        const uint i_r = i / kn, i_c = i % kn;
-        tk[i] = (r0 + i_r < m) ? x[(size_t)(r0 + i_r) * k + k0 + i_c] : 0.0f;
-      }
-      __syncthreads();
-      if (j < n && r0 + rr < m) {
-        const float* __restrict wr = w + (size_t)j * k + k0;
-        for (uint c = 0; c < kn; c++) acc += tk[rr * kn + c] * wr[c];
+    // The `j < n` guard wraps the whole K-loop (as in the L0 kernel): every thread of the block hits
+    // every barrier the same number of times — a divergent barrier is UB and produced the NaN/illegal
+    // -access mess this replaced.
+    if (j < n) {
+      const float* __restrict wr = w + (size_t)j * k;
+      for (uint k0 = 0; k0 < k; k0 += 64u) {
+        const uint kn = k - k0 < 64u ? (uint)(k - k0) : 64u;
+        __syncthreads();
+        for (uint i = tid; i < GEMM_R * kn; i += 256u) {
+          const uint i_r = i / kn, i_c = i % kn;
+          tk[i] = (r0 + i_r < m) ? x[(size_t)(r0 + i_r) * k + k0 + i_c] : 0.0f;
+        }
+        __syncthreads();
+        for (uint c = 0; c < kn; c++) acc += tk[rr * kn + c] * wr[k0 + c];
       }
     }
     if (j < n && r < m)

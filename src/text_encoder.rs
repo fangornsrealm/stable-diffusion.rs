@@ -134,7 +134,7 @@ impl TextEncoder {
             let n_head = if dim % 16 == 0 { dim / 64 } else { 1 };
             layers.push(Layer {
                 ln1: np(file, &format!("{p}.layer_norm1"))?,
-                qkv: (Weight { rows: 3 * dim, cols: dim, data: qkv, id: 0 }, qkvb),
+                qkv: (Weight { rows: 3 * dim, cols: dim, data: qkv, id: crate::model_io::next_weight_id() }, qkvb),
                 out: (o_w, o_b),
                 ln2: np(file, &format!("{p}.layer_norm2"))?,
                 fc1: w_b(file, &format!("{p}.mlp.fc1"))?,
@@ -208,13 +208,15 @@ impl TextEncoder {
         let mut v4 = Act::zeros(&[1, self.layers[0].n_head, n, self.layers[0].d_head]);
         let mut attn_out = Act::zeros(&[1, self.layers[0].n_head, n, self.layers[0].d_head]);
 
-        for layer in self.layers.iter() {
+        for (li, layer) in self.layers.iter().enumerate() {
             let nh = layer.n_head;
             let dh = layer.d_head;
             // self-attention
             normed.data.copy_from_slice(&h.data);
             ln(&mut normed, &layer.ln1.0, &layer.ln1.1, 1e-5);
+            
             eng.gemm(&normed, &layer.qkv.0, Some(&Act::from(&[1, 3 * dim], layer.qkv.1.clone())), &mut qkv_out);
+            
             for t in 0..n {
                 for hh in 0..nh {
                     for d in 0..dh {
@@ -233,19 +235,26 @@ impl TextEncoder {
                     }
                 }
             }
+            
             eng.gemm(&h, &layer.out.0, Some(&Act::from(&[1, dim], layer.out.1.clone())), &mut proj_out);
             for i in 0..h.len() {
                 h.data[i] += proj_out.data[i];
             }
+            
             // MLP
             normed.data.copy_from_slice(&h.data);
+            
             ln(&mut normed, &layer.ln2.0, &layer.ln2.1, 1e-5);
+            
             eng.gemm(&normed, &layer.fc1.0, Some(&Act::from(&[1, layer.fc1.0.rows], layer.fc1.1.clone())), &mut mid);
+            
             gelu_inplace(&mut mid);
             eng.gemm(&mid, &layer.fc2.0, Some(&Act::from(&[1, layer.fc2.0.rows], layer.fc2.1.clone())), &mut mlp_out);
+            
             for i in 0..h.len() {
                 h.data[i] += mlp_out.data[i];
             }
+            
         }
 
         let mut emb = h;
