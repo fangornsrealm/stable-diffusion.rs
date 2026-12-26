@@ -47,9 +47,9 @@ float gelu_(float v) {
 #define GEMM_R 8u
 #define GEMM_C 32u
 layout(local_size_x = 256) in;
+shared float tk[GEMM_C * 64];
 void main() {
     uint m = uint(pc.u[0] & 0xffffffffu), n = uint(pc.u[1] & 0xffffffffu), k = uint(pc.u[2] & 0xffffffffu);
-    shared float tk[GEMM_C * 64];
     uint r0 = gl_WorkGroupID.x * GEMM_R;
     if (r0 >= m) return;
     uint tid = gl_LocalInvocationIndex;
@@ -76,28 +76,8 @@ void main() {
             if (j < n && r0 + rr < m) {
                 for (uint c = 0u; c < kn; c++) acc += tk[rr * kn + c] * w.v[j * k + k0 + c];
             }
-            // DEBUG (temporary): thread 0 dumps the tile row, x's first 8, and pc.u[8..12] as floats.
-            if (gl_WorkGroupID.x == 0 && gl_LocalInvocationIndex == 0 && k0 == 0u) {
-                F32 magic = F32(uint64_t(uint(pc.u[11])));
-                magic.v[0] = 12345.0;
-                F32 dbg = F32(uint64_t(uint(pc.u[11])));
-                for (uint c = 0u; c < min(kn, 8u); c++) dbg.v[c] = tk[c];
-                for (uint c = 0u; c < min(kn, 8u); c++) dbg.v[8 + c] = x.v[c];
-                for (uint c = 0u; c < 4u; c++) dbg.v[16 + c] = uintBitsToFloat(uint(pc.u[8 + c] & 0xffffffffu));
-                // raw u64 of pc.u[8] split into two u32 halves; then all 16 words' low halves
-                uint64_t w = pc.u[8];
-                dbg.v[20] = uintBitsToFloat(uint(w & 0xffffffffu));
-                dbg.v[21] = uintBitsToFloat(uint(w >> 32));
-                for (uint c = 0u; c < 16u; c++) dbg.v[24 + c] = uintBitsToFloat(uint(pc.u[c] & 0xffffffffu));
-                magic.v[40] = 54321.0;
-            }
         }
-        if (j < n && r < m) o.v[r * n + j] = acc + (pc.u[3] & 0xffffffffu != 0 ? bias.v[j] : 0.0);
-    }
-    // DEBUG (temporary): write the magic at the very end, after all output writes.
-    if (gl_WorkGroupID.x == 0 && gl_LocalInvocationIndex == 0) {
-        F32 magic = F32(uint64_t(uint(pc.u[11])));
-        magic.v[0] = uintBitsToFloat(uint(pc.u[0] & 0xffffffffu));  // m as a float
+        if (j < n && r < m) o.v[r * n + j] = acc + ((pc.u[3] & 0xffffffffu) != 0u ? bias.v[j] : 0.0);
     }
 }
 #endif
@@ -263,17 +243,5 @@ void main() {
             o.v[(h * nq + t) * hd + d] = acc;
         }
     }
-}
-#endif
-#ifdef KERNEL_ECHO
-// Debug kernel: writes pc.u[0..3] (the scalars) and pc.u[8] (the first address word) into the output
-// buffer, whose address the kernel reads from pc.u[8]. Unconditional.
-layout(local_size_x = 1) in;
-void main() {
-    F32 o = F32(uint64_t(uint(pc.u[8] & 0xffffffffu)));
-    o.v[0] = uintBitsToFloat(uint(pc.u[0] & 0xffffffffu));
-    o.v[1] = uintBitsToFloat(uint(pc.u[1] & 0xffffffffu));
-    o.v[2] = uintBitsToFloat(uint(pc.u[2] & 0xffffffffu));
-    o.v[3] = uintBitsToFloat(uint(pc.u[3] & 0xffffffffu));
 }
 #endif

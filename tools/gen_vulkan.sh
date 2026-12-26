@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 src=src/vulkan/shaders/kernels.comp
 out=src/vulkan/spv
 mkdir -p "$out"
-KERNELS="GEMM GELU SILU SILU_MUL NORM_ROWS LINCOMB ADD ATTN ECHO"
+KERNELS="GEMM GELU SILU SILU_MUL NORM_ROWS LINCOMB ADD ATTN"
 for k in $KERNELS; do
     if [ -f "$out/$k.spv" ] && [ "$out/$k.spv" -nt "$src" ] && [ "$out/$k.spv" -nt tools/gen_vulkan.sh ]; then
         continue

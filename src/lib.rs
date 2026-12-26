@@ -18,6 +18,7 @@ pub mod generator;
 pub mod l0;
 pub mod vulkan;
 pub mod cuda;
+pub mod hip;
 
 #[cfg(feature = "webui")]
 pub mod webui;

@@ -27,7 +27,6 @@ const SPV: &[(&str, &[u8])] = &[
     ("lincomb", include_bytes!("spv/lincomb.spv")),
     ("add", include_bytes!("spv/add.spv")),
     ("attn", include_bytes!("spv/attn.spv")),
-    ("echo", include_bytes!("spv/echo.spv")),
 ];
 
 /// The address buffer holds this many u64 words (the kernels reference a[0..8]).
@@ -101,7 +100,12 @@ impl Vk {
         let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default().buffer_device_address(true);
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
+        // The kernels use uint64_t buffer references (SPIR-V Int64), which require the *core*
+        // shaderInt64 device feature (a 1.3 feature in VkPhysicalDeviceFeatures, NOT in the
+        // Vulkan13Features struct). VUID-VkShaderModuleCreateInfo-pCode-08740.
+        let core_feats = vk::PhysicalDeviceFeatures::default().shader_int64(true);
         let mut feats = vk::PhysicalDeviceFeatures2::default()
+            .features(core_feats)
             .push_next(&mut f11)
             .push_next(&mut f12)
             .push_next(&mut f13);
@@ -257,13 +261,22 @@ impl Vk {
     pub fn alloc(&self, elems: usize) -> Result<(vk::Buffer, vk::DeviceMemory)> {
         ensure!(elems > 0, "empty allocation");
         unsafe {
+            // SHADER_DEVICE_ADDRESS is mandatory before vkGetBufferDeviceAddress
+            // (VUID-VkBufferDeviceAddressInfo-buffer-02601). It is a 1.4 64-bit bit (1u64<<41)
+            // that does not fit the 32-bit VkBufferUsageFlags, so it goes through the
+            // VkBufferUsageFlags2CreateInfo pNext chain.
+            let mut flags2 = vk::BufferUsageFlags2CreateInfoKHR::default()
+                .usage(vk::BufferUsageFlags2KHR::SHADER_DEVICE_ADDRESS);
             let b = self.0.dev.create_buffer(
                 &vk::BufferCreateInfo {
                     size: (elems * 4) as vk::DeviceSize,
-                    usage: vk::BufferUsageFlags::STORAGE_BUFFER,
+                    usage: vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::TRANSFER_SRC
+                        | vk::BufferUsageFlags::TRANSFER_DST,
                     sharing_mode: vk::SharingMode::EXCLUSIVE,
                     ..Default::default()
-                },
+                }
+                .push_next(&mut flags2),
                 None,
             )?;
             let reqs = self.0.dev.get_buffer_memory_requirements(b);

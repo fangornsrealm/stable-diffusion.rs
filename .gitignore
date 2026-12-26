@@ -1,4 +1,5 @@
 /models
+/ggml
 /rustingstrata-intel
 /stable-diffusion.cpp
 /sdnext

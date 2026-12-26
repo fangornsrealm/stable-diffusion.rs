@@ -219,6 +219,8 @@ impl RunContext {
             Box::new(crate::ops::VulkanEngine::new(0)?)
         } else if opt.use_cuda() {
             Box::new(crate::ops::CudaEngine::new(0)?)
+        } else if opt.use_hip() {
+            Box::new(crate::ops::HipEngine::new(0)?)
         } else if opt.use_gpu() {
             Box::new(crate::ops::L0Engine::new()?)
         } else {

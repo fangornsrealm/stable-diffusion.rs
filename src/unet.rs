@@ -209,7 +209,7 @@ impl ResBlock {
         let mut h = x.clone();
         group_norm(&mut h, &self.gn1.0, &self.gn1.1, 32, 1e-6);
         silu_inplace(&mut h);
-        let mut c1 = Act::zeros(&h.dims);
+        let mut c1 = Act::zeros(&[h.dims[0], self.conv1.out_c, h.dims[2], h.dims[3]]);
         self.conv1.forward(eng, &h, &mut c1);
         h = c1;
         if let Some((ew, eb)) = &self.emb {
@@ -238,7 +238,7 @@ impl ResBlock {
         }
         group_norm(&mut h, &self.gn2.0, &self.gn2.1, 32, 1e-6);
         silu_inplace(&mut h);
-        let mut h2 = Act::zeros(&h.dims);
+        let mut h2 = Act::zeros(&[h.dims[0], self.conv2.out_c, h.dims[2], h.dims[3]]);
         self.conv2.forward(eng, &h, &mut h2);
         // residual: out = h2 + x (or skip-conv(x))
         match &self.skip {
@@ -558,14 +558,12 @@ impl Unet {
         let mut n_head = 0usize;
         let mut d_head = 0usize;
         for &i in &input_indices {
-            // block .0 = resnet or downsample; .1 = attention
+            // block .0 = resnet or downsample; .1 = attention.
+            // Index 0 (input_blocks.0.0, the 4->320 stride-1 in_conv) is handled separately as
+            // `in_conv` (see forward below); the resblock loop starts at index 1, matching the
+            // reference unet.hpp (input block 0 applied once, then the loop runs 1..=11).
             if i == 0 {
-                // input_blocks.0.0 is the conv_in (4 -> 320, stride 1)
-                input_blocks.push(InputBlock::Down(Conv2d::from_gguf(
-                    file,
-                    &format!("model.diffusion_model.input_blocks.{i}.0"),
-                    1,
-                )?));
+                continue;
             } else if file.has(&format!("model.diffusion_model.input_blocks.{i}.0.op.weight")) {
                 // downsampler conv (the ".op" blocks at level boundaries), stride 2
                 input_blocks.push(InputBlock::Down(Conv2d::from_gguf(
@@ -687,10 +685,14 @@ impl Unet {
         let mut emb2 = Act::zeros(&[b, self.time_embed.1.w.rows]);
         self.time_embed.1.forward(eng, &emb, &mut emb2);
 
-        // in conv
+        // in conv: input_blocks.0.0 is a stride-1 4->320 conv, so the output keeps the input's
+        // spatial size and takes the conv's output channel count (not the input's 4). See the
+        // reference unet.hpp:601 — `input_blocks_0_0->forward(ctx, x)` produces h [N, 320, H, W].
         if std::env::var_os("SDRSC_DEBUG").is_some() {
         }
-        let mut h = Act::zeros(&[b, x.dims[1], x.dims[2], x.dims[3]]);
+        let (oh, ow) = (if self.in_conv.stride == 1 { x.dims[2] } else { x.dims[2] / 2 },
+                        if self.in_conv.stride == 1 { x.dims[3] } else { x.dims[3] / 2 });
+        let mut h = Act::zeros(&[b, self.in_conv.out_c, oh, ow]);
         if std::env::var_os("SDRSC_DEBUG").is_some() {
         }
         self.in_conv.forward(eng, x, &mut h);
@@ -705,7 +707,9 @@ impl Unet {
         for blk in self.input_blocks.iter() {
             match blk {
                 InputBlock::Resnet(r) => {
-                    let mut o = Act::zeros(&h.dims);
+                    // Use the block's output channel count, not h.dims[1] (the input channels).
+                    // A ResBlock at a level transition (e.g. 320→640) changes the channel count.
+                    let mut o = Act::zeros(&[b, r.conv2.out_c, h.dims[2], h.dims[3]]);
                     r.forward(eng, &h, &emb2.data, &mut o);
                     h = o;
                 }

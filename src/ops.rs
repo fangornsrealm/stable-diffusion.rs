@@ -595,6 +595,187 @@ impl Engine for CudaEngine {
     }
 }
 
+// ---------------- HIP engine ----------------
+
+/// The AMD HIP/ROCm backend: the same ops as the CUDA engine, run as HIP kernels (src/hip/kernels.cu)
+/// through the HIP runtime loaded by name on libamdhip64. Same wedged -> CPU fallback contract as
+/// the other GPU engines: the first failed launch routes every later op through the CPU engine for
+/// the rest of the run.
+pub struct HipEngine {
+    hip: crate::hip::Hip,
+    wedged: std::sync::atomic::AtomicBool,
+    /// Resident device copies of the weight matrices, keyed by (id, data length) — the same
+    /// upload-once cache as CudaEngine. The length is part of the key because a conv re-view
+    /// (unet.rs) reuses the original weight's `id`, and quantized GGUF weights can carry fewer
+    /// values than rows*cols, so two logically-distinct tensors may share an id.
+    weights: std::sync::Mutex<std::collections::HashMap<(usize, usize), crate::hip::DevBuf>>,
+}
+
+impl HipEngine {
+    pub fn new(device: usize) -> Result<Self> {
+        let hip = crate::hip::Hip::new(device)?;
+        Ok(HipEngine {
+            hip,
+            wedged: std::sync::atomic::AtomicBool::new(false),
+            weights: std::sync::Mutex::new(std::collections::HashMap::new()),
+        })
+    }
+
+    fn is_wedged(&self) -> bool {
+        self.wedged.load(std::sync::atomic::Ordering::Relaxed) || self.hip.is_wedged()
+    }
+
+    fn set_wedged(&self) {
+        self.wedged.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.hip.mark_wedged();
+        eprintln!("sdrsc: HIP error — falling back to CPU for the rest of the run");
+    }
+
+    /// The resident device copy of `w`, uploading it on first use.
+    fn weight_buf(&self, w: &Weight) -> Option<crate::hip::DevBuf> {
+        let key = (w.id, w.data.len());
+        {
+            let cache = self.weights.lock().unwrap();
+            if let Some(b) = cache.get(&key) {
+                return Some(*b);
+            }
+        }
+        match self.hip.upload_f32(&w.data) {
+            Ok(b) => {
+                self.weights.lock().unwrap().insert(key, b);
+                Some(b)
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// Upload inputs, run one kernel, copy the result out — the mirror of CudaEngine::run1.
+    fn run1(&self, name: &'static str, ins: &[&[f32]], scalars: &[u64], out_len: usize, grid: u32) -> Vec<f32> {
+        match self.hip.run1(name, ins, scalars, out_len, grid, 256) {
+            Ok(out) => out,
+            Err(e) => {
+                if std::env::var_os("SDRSC_HIP_DEBUG").is_some() {
+                    eprintln!("sdrsc: hip {name} failed: {e:?}");
+                }
+                self.set_wedged();
+                Vec::new()
+            }
+        }
+    }
+}
+
+impl Engine for HipEngine {
+    fn name(&self) -> &str {
+        if self.is_wedged() {
+            "cpu (hip wedged)"
+        } else {
+            self.hip.name()
+        }
+    }
+
+    fn gemm(&self, x: &Act, w: &Weight, bias: Option<&Act>, out: &mut Act) {
+        if self.is_wedged() {
+            return CpuEngine.gemm(x, w, bias, out);
+        }
+        let (m, _k, n) = (x.dims[x.dims.len() - 2], x.dims[x.dims.len() - 1], w.rows);
+        let w_buf = match self.weight_buf(w) {
+            Some(b) => b,
+            None => {
+                self.set_wedged();
+                return CpuEngine.gemm(x, w, bias, out);
+            }
+        };
+        let bias_data: Vec<f32> = match bias {
+            Some(b) => b.data.clone(),
+            None => vec![0.0],
+        };
+        let has_bias = if bias.is_some() { 1 } else { 0 };
+        // The kernel's pointer order is (x, w, bias): the resident weight goes in the middle.
+        let args = [
+            crate::hip::Arg::Host(&x.data),
+            crate::hip::Arg::Resident(w_buf),
+            crate::hip::Arg::Host(&bias_data),
+        ];
+        if std::env::var_os("SDRSC_HIP_TRACE").is_some() {
+            eprintln!("sdrsc: hip gemm m={m} n={n} k={} x.len={} w.len={} w.rows={} w.cols={} bias={} out.len={}",
+                x.dims[x.dims.len()-1], x.data.len(), w.data.len(), w.rows, w.cols, bias.map(|b|b.data.len()).unwrap_or(0), out.data.len());
+        }
+        let res = match self.hip.run1_with_bufs("gemm", &args,
+                                               &[m as u64, n as u64, x.dims[x.dims.len() - 1] as u64, has_bias, w.data.len() as u64],
+                                               out.data.len(), ceil_div(m * n, 256) as u32, 256) {
+            Ok(r) => r,
+            Err(e) => {
+                if std::env::var_os("SDRSC_HIP_DEBUG").is_some() {
+                    eprintln!("sdrsc: hip gemm failed: {e:?}");
+                }
+                self.set_wedged();
+                return CpuEngine.gemm(x, w, bias, out);
+            }
+        };
+        if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.gemm(x, w, bias, out); }
+    }
+
+    fn gelu(&self, x: &Act, out: &mut Act) {
+        if self.is_wedged() {
+            return CpuEngine.gelu(x, out);
+        }
+        let res = self.run1("gelu", &[&x.data], &[out.data.len() as u64], out.data.len(), ceil_div(out.data.len(), 256) as u32);
+        if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.gelu(x, out); }
+    }
+
+    fn silu(&self, x: &Act, out: &mut Act) {
+        if self.is_wedged() {
+            return CpuEngine.silu(x, out);
+        }
+        let res = self.run1("silu_k", &[&x.data], &[out.data.len() as u64], out.data.len(), ceil_div(out.data.len(), 256) as u32);
+        if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.silu(x, out); }
+    }
+
+    fn silu_mul(&self, a: &Act, b: &Act, out: &mut Act) {
+        if self.is_wedged() {
+            return CpuEngine.silu_mul(a, b, out);
+        }
+        let res = self.run1("silu_mul_k", &[&a.data, &b.data], &[out.data.len() as u64],
+                            out.data.len(), ceil_div(out.data.len(), 256) as u32);
+        if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.silu_mul(a, b, out); }
+    }
+
+    fn norm_rows(&self, x: &Act, eps: f32, out: &mut Act) {
+        if self.is_wedged() {
+            return CpuEngine.norm_rows(x, eps, out);
+        }
+        let cols = *x.dims.last().unwrap();
+        let rows = x.len() / cols;
+        let res = self.run1("norm_rows", &[&x.data],
+                            &[rows as u64, cols as u64, eps.to_bits() as u64],
+                            out.data.len(), rows as u32);
+        if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.norm_rows(x, eps, out); }
+    }
+
+    fn lincomb(&self, a: f32, x: &Act, b: f32, z: &Act, out: &mut Act) {
+        if self.is_wedged() {
+            return CpuEngine.lincomb(a, x, b, z, out);
+        }
+        let res = self.run1("lincomb", &[&x.data, &z.data],
+                            &[out.data.len() as u64, a.to_bits() as u64, b.to_bits() as u64],
+                            out.data.len(), ceil_div(out.data.len(), 256) as u32);
+        if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.lincomb(a, x, b, z, out); }
+    }
+
+    fn attention(&self, q: &Act, k: &Act, v: &Act, out: &mut Act) {
+        if self.is_wedged() {
+            return CpuEngine.attention(q, k, v, out);
+        }
+        let (b, nhq, nq, hd) = (q.dims[0], q.dims[1], q.dims[2], q.dims[3]);
+        let (nhk, nk) = (k.dims[1], k.dims[2]);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let res = self.run1("attn", &[&q.data, &k.data, &v.data],
+                            &[nhq as u64, nhk as u64, nq as u64, nk as u64, hd as u64, scale.to_bits() as u64],
+                            out.data.len(), (b * nq) as u32);
+        if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.attention(q, k, v, out); }
+    }
+}
+
 // ---------------- Vulkan engine ----------------
 
 /// The "vulcan" backend: the same ops as the L0 engine, run as Vulkan compute kernels through ash
