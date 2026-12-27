@@ -300,6 +300,10 @@ pub fn serve(cli_args: &[String]) -> Result<()> {
                     cfg.server.host = a.clone();
                 }
             }
+            // --listen: bind all interfaces (0.0.0.0), same as `--host 0.0.0.0`.
+            "--listen" => {
+                cfg.server.host = "0.0.0.0".into();
+            }
             "--port" => {
                 i += 1;
                 if let Some(a) = cli_args.get(i) {

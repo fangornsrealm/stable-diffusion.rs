@@ -192,36 +192,46 @@ impl Engine for CpuEngine {
         let (b, nq, nhq, hd) = (q.dims[0], q.dims[1], q.dims[2], q.dims[3]);
         let (nk, nhk) = (k.dims[1], k.dims[2]);
         let scale = 1.0 / (hd as f32).sqrt();
-        out.data.par_iter_mut().enumerate().for_each(|(oi, o)| {
-            let bi = oi / (nq * nhq * hd);
-            let t  = (oi / (nhq * hd)) % nq;
-            let h  = (oi / hd) % nhq;
-            let d  = oi % hd;
-            let kvh = h * nhk / nhq;
-            let mut m = f32::NEG_INFINITY;
-            let mut scores: Vec<f32> = Vec::with_capacity(nk);
-            for p in 0..nk {
-                let qo = ((bi * nq + t) * nhq + h) * hd;
-                let ko = ((bi * nk + p) * nhk + kvh) * hd;
-                let mut s = 0.0;
-                for i in 0..hd {
-                    s += q.data[qo + i] * k.data[ko + i];
+        // One pass per (batch, query, head): scores computed once, softmax in registers, then the
+        // weighted V sum. The previous per-(query,head,dim) formulation recomputed every score for
+        // every output dim — O(nq*nk*hd) per head instead of O(nq*nk), which made 1024px attention
+        // take tens of minutes per call.
+        out.data
+            .par_chunks_mut(nhq * hd)
+            .enumerate()
+            .for_each(|(bnt, oblock)| {
+                let bi = bnt / nq;
+                let t = bnt % nq;
+                let mut scores = vec![0.0f32; nk];
+                for h in 0..nhq {
+                    let kvh = h * nhk / nhq;
+                    let qo = ((bi * nq + t) * nhq + h) * hd;
+                    let mut m = f32::NEG_INFINITY;
+                    for p in 0..nk {
+                        let ko = ((bi * nk + p) * nhk + kvh) * hd;
+                        let mut s = 0.0;
+                        for i in 0..hd {
+                            s += q.data[qo + i] * k.data[ko + i];
+                        }
+                        s *= scale;
+                        scores[p] = s;
+                        if s > m { m = s; }
+                    }
+                    let mut l = 0.0;
+                    for p in 0..nk { l += (scores[p] - m).exp(); }
+                    let rl = 1.0 / l;
+                    let ob = oblock[h * hd..(h + 1) * hd].chunks_mut(hd);
+                    for (d, oblock_d) in ob.enumerate() {
+                        let mut acc = 0.0;
+                        for p in 0..nk {
+                            let w = (scores[p] - m).exp() * rl;
+                            let vo = ((bi * nk + p) * nhk + kvh) * hd + d;
+                            acc += w * v.data[vo];
+                        }
+                        oblock_d[0] = acc;
+                    }
                 }
-                s *= scale;
-                scores.push(s);
-                if s > m { m = s; }
-            }
-            let mut l = 0.0;
-            for s in scores.iter() { l += (*s - m).exp(); }
-            let rl = 1.0 / l;
-            let mut acc = 0.0;
-            for (p, s) in scores.iter().enumerate() {
-                let w = (*s - m).exp() * rl;
-                let vo = ((bi * nk + p) * nhk + kvh) * hd + d;
-                acc += w * v.data[vo];
-            }
-            *o = acc;
-        });
+            });
     }
 
     fn attention_causal(&self, q: &Act, k: &Act, v: &Act, out: &mut Act) {
@@ -230,40 +240,46 @@ impl Engine for CpuEngine {
         let (b, nq, nhq, hd) = (q.dims[0], q.dims[1], q.dims[2], q.dims[3]);
         let (nk, nhk) = (k.dims[1], k.dims[2]);
         let scale = 1.0 / (hd as f32).sqrt();
-        out.data.par_iter_mut().enumerate().for_each(|(oi, o)| {
-            let bi = oi / (nq * nhq * hd);
-            let t  = (oi / (nhq * hd)) % nq;
-            let h  = (oi / hd) % nhq;
-            let d  = oi % hd;
-            let kvh = h * nhk / nhq;
-            let mut m = f32::NEG_INFINITY;
-            let mut scores: Vec<f32> = Vec::with_capacity(nk);
-            for p in 0..nk.min(t + 1) {
-                let qo = ((bi * nq + t) * nhq + h) * hd;
-                let ko = ((bi * nk + p) * nhk + kvh) * hd;
-                let mut s = 0.0;
-                for i in 0..hd {
-                    s += q.data[qo + i] * k.data[ko + i];
+        // Single score pass per (batch, query, head) — see CpuEngine::attention for why.
+        out.data
+            .par_chunks_mut(nhq * hd)
+            .enumerate()
+            .for_each(|(bnt, oblock)| {
+                let bi = bnt / nq;
+                let t = bnt % nq;
+                let mut scores = vec![0.0f32; nk];
+                for h in 0..nhq {
+                    let kvh = h * nhk / nhq;
+                    let qo = ((bi * nq + t) * nhq + h) * hd;
+                    let mut m = f32::NEG_INFINITY;
+                    for p in 0..nk.min(t + 1) {
+                        let ko = ((bi * nk + p) * nhk + kvh) * hd;
+                        let mut s = 0.0;
+                        for i in 0..hd {
+                            s += q.data[qo + i] * k.data[ko + i];
+                        }
+                        s *= scale;
+                        scores[p] = s;
+                        if s > m { m = s; }
+                    }
+                let mut l = 0.0;
+                for p in 0..nk.min(t + 1) { l += (scores[p] - m).exp(); }
+                let rl = 1.0 / l;
+                for h in 0..nhq {
+                    let kvh = h * nhk / nhq;
+                    let ob = &mut oblock[h * hd..(h + 1) * hd];
+                    for d in 0..hd {
+                        let mut acc = 0.0;
+                        for p in 0..nk.min(t + 1) {
+                            let w = (scores[p] - m).exp() * rl;
+                            let vo = ((bi * nk + p) * nhk + kvh) * hd + d;
+                            acc += w * v.data[vo];
+                        }
+                        ob[d] = acc;
+                    }
                 }
-                s *= scale;
-                scores.push(s);
-                if s > m { m = s; }
-            }
-            if scores.is_empty() {
-                *o = 0.0;
-                return;
-            }
-            let mut l = 0.0;
-            for s in scores.iter() { l += (*s - m).exp(); }
-            let rl = 1.0 / l;
-            let mut acc = 0.0;
-            for (p, s) in scores.iter().enumerate() {
-                let w = (*s - m).exp() * rl;
-                let vo = ((bi * nk + p) * nhk + kvh) * hd + d;
-                acc += w * v.data[vo];
-            }
-            *o = acc;
-        });
+                }
+            });
     }
 }
 
@@ -399,8 +415,16 @@ impl Engine for L0Engine {
         if self.is_wedged() {
             return CpuEngine.attention(q, k, v, out);
         }
+
         let (b, nq, nhq, hd) = (q.dims[0], q.dims[1], q.dims[2], q.dims[3]);
         let (nk, nhk) = (k.dims[1], k.dims[2]);
+        // The attn kernel is one 256-thread workgroup per query position; ANV (Mesa 26.2, BMG)
+        // wedges the device (ERROR_DEVICE_LOST) on large dispatches (4096 groups at 512px wedged
+        // intermittently, 16384 at 1024px always). Below the threshold it is correct and fast.
+        const ATTN_MAX_GROUPS: u32 = 2048;
+        if (b * nq) as u32 > ATTN_MAX_GROUPS {
+            return CpuEngine.attention(q, k, v, out);
+        }
         let scale = 1.0 / (hd as f32).sqrt();
         let res = self.run1("attn", &[&q.data, &k.data, &v.data],
                             &[nhq as u64, nhk as u64, nq as u64, nk as u64, hd as u64, scale.to_bits() as u64],
@@ -818,8 +842,16 @@ impl Engine for HipEngine {
         if self.is_wedged() {
             return CpuEngine.attention(q, k, v, out);
         }
+
         let (b, nq, nhq, hd) = (q.dims[0], q.dims[1], q.dims[2], q.dims[3]);
         let (nk, nhk) = (k.dims[1], k.dims[2]);
+        // The attn kernel is one 256-thread workgroup per query position; ANV (Mesa 26.2, BMG)
+        // wedges the device (ERROR_DEVICE_LOST) on large dispatches (4096 groups at 512px wedged
+        // intermittently, 16384 at 1024px always). Below the threshold it is correct and fast.
+        const ATTN_MAX_GROUPS: u32 = 2048;
+        if (b * nq) as u32 > ATTN_MAX_GROUPS {
+            return CpuEngine.attention(q, k, v, out);
+        }
         let scale = 1.0 / (hd as f32).sqrt();
         let res = self.run1("attn", &[&q.data, &k.data, &v.data],
                             &[nhq as u64, nhk as u64, nq as u64, nk as u64, hd as u64, scale.to_bits() as u64],
@@ -916,9 +948,17 @@ impl Engine for VulkanEngine {
             None => vec![0.0],
         };
         let has_bias = if bias.is_some() { 1 } else { 0 };
+        // ANV (Mesa 26.2, BMG) wedges the device on very large gemm dispatches at 1024px
+        // (m = 16384 rows -> 2048 groups measured wedging once; the attn guard above keeps the
+        // 16384-group attn dispatches off the GPU). Cap the row-block count likewise.
+        const GEMM_MAX_GROUPS: u32 = 4096;
+        let groups = ceil_div(m, 8) as u32;
+        if groups > GEMM_MAX_GROUPS {
+            return CpuEngine.gemm(x, w, bias, out);
+        }
         let res = self.run1("gemm", &[&x.data, &w.data, &bias_data],
                             &[m as u64, n as u64, x.dims[x.dims.len() - 1] as u64, has_bias],
-                            out.data.len(), ceil_div(m, 8) as u32);
+                            out.data.len(), groups);
         if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.gemm(x, w, bias, out); }
     }
 
@@ -973,8 +1013,16 @@ impl Engine for VulkanEngine {
         if self.is_wedged() {
             return CpuEngine.attention(q, k, v, out);
         }
+
         let (b, nq, nhq, hd) = (q.dims[0], q.dims[1], q.dims[2], q.dims[3]);
         let (nk, nhk) = (k.dims[1], k.dims[2]);
+        // The attn kernel is one 256-thread workgroup per query position; ANV (Mesa 26.2, BMG)
+        // wedges the device (ERROR_DEVICE_LOST) on large dispatches (4096 groups at 512px wedged
+        // intermittently, 16384 at 1024px always). Below the threshold it is correct and fast.
+        const ATTN_MAX_GROUPS: u32 = 2048;
+        if (b * nq) as u32 > ATTN_MAX_GROUPS {
+            return CpuEngine.attention(q, k, v, out);
+        }
         let scale = 1.0 / (hd as f32).sqrt();
         let res = self.run1("attn", &[&q.data, &k.data, &v.data],
                             &[nhq as u64, nhk as u64, nq as u64, nk as u64, hd as u64, scale.to_bits() as u64],

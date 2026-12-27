@@ -54,6 +54,7 @@ struct Inner {
     pipes: std::sync::Mutex<HashMap<&'static str, (vk::Pipeline, vk::PipelineLayout, vk::DescriptorSet)>>,
     /// Timestamp query pool (created when SDRSC_VK_DEBUG is set).
     ts_pool: Option<vk::QueryPool>,
+    primed: std::sync::atomic::AtomicBool,
     wedged: std::sync::atomic::AtomicBool,
 }
 
@@ -241,6 +242,7 @@ impl Vk {
             name,
             pipes: std::sync::Mutex::new(HashMap::new()),
             ts_pool: None,
+            primed: std::sync::atomic::AtomicBool::new(false),
             wedged: std::sync::atomic::AtomicBool::new(false),
         };
         let ts_pool = if std::env::var_os("SDRSC_VK_DEBUG").is_some() {
@@ -508,6 +510,28 @@ impl Vk {
         }
     }
 
+    /// Mesa ANV (26.2, Battlemage) SIGSEGVs inside libvulkan_intel.so on the first *fenced*
+    /// vkQueueSubmit of a process. A null-fence submission of a real command buffer first makes
+    /// the next fenced submission succeed (probed 2026-12-27; empty submissions and idle waits
+    /// do not prime it).
+    fn anv_prime(&self) -> Result<()> {
+        if self.0.primed.swap(true, std::sync::atomic::Ordering::Relaxed) { return Ok(()); }
+        unsafe {
+            let cbs = self.0.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo {
+                command_pool: self.0.pool, level: vk::CommandBufferLevel::PRIMARY, command_buffer_count: 1, ..Default::default()
+            })?;
+            let cb = cbs[0];
+            self.0.dev.reset_command_buffer(cb, vk::CommandBufferResetFlags::RELEASE_RESOURCES)?;
+            self.0.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default())?;
+            self.0.dev.end_command_buffer(cb)?;
+            self.0.dev.queue_submit(self.0.queue, &[vk::SubmitInfo { command_buffer_count: 1, p_command_buffers: [cb].as_ptr(), ..Default::default() }], vk::Fence::null())?;
+            self.0.dev.queue_wait_idle(self.0.queue)?;
+            self.0.dev.free_command_buffers(self.0.pool, &[cb]);
+            eprintln!("sdrsc: vk: ANV first-submit prime done");
+        }
+        Ok(())
+    }
+
     /// Write the operand addresses + scalar words, record one dispatch, submit and wait.
     pub fn run(&self, kernel: &'static str, addrs: &[u64], scalars: &[u64], groups: [u32; 3]) -> Result<()> {
         ensure!(addrs.len() <= ADDR_WORDS, "{kernel}: {} address args > {ADDR_WORDS}", addrs.len());
@@ -569,6 +593,11 @@ impl Vk {
                 // Queue-family + submit properties for diagnosis.
                 let qfi = self.0.qf;
                 eprintln!("sdrsc: vk debug: queue family {qfi}");
+            }
+            self.anv_prime()?;
+            if std::env::var_os("SDRSC_VK_NFS").is_some() {
+                let _ = d.queue_submit(self.0.queue, &[vk::SubmitInfo { command_buffer_count: 1, p_command_buffers: [cb].as_ptr(), ..Default::default() }], vk::Fence::null());
+                let _ = d.queue_wait_idle(self.0.queue);
             }
             d.queue_submit(self.0.queue, &[si], self.0.fence)?;
             let wf = d.wait_for_fences(&[self.0.fence], true, u64::MAX);
