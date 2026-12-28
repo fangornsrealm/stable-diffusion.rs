@@ -74,7 +74,7 @@ pub struct L0(Arc<Inner>);
 
 impl L0 {
     pub fn new(device: usize) -> Result<Self> {
-        let ze = ffi::load();
+        let ze = ffi::load()?;
         unsafe {
             ffi::check("zeInit", (ze.zeInit)(ffi::ZE_INIT_FLAG_GPU_ONLY))?;
             let mut nd = 0u32;

@@ -28,9 +28,11 @@
       <div class="row">
         <label class="gr-input-label" for="backend">Backend</label>
         <select id="backend" class="gr-input">
+          <option value="auto">auto (probe &amp; benchmark)</option>
           <option value="l0">l0 (Level Zero / Intel Arc)</option>
           <option value="vulkan">vulkan</option>
           <option value="cuda">cuda (NVIDIA)</option>
+          <option value="hip">hip (AMD/ROCm)</option>
           <option value="cpu">cpu</option>
         </select>
       </div>

@@ -157,9 +157,11 @@ fn parse_txt2img(app: &AppState, body: &str, content_type: Option<&str>) -> Resu
     if w == 0 || h == 0 || w % 8 != 0 || h % 8 != 0 {
         return Err("width/height must be non-zero multiples of 8".into());
     }
-    if !matches!(backend.as_str(), "l0" | "vulkan" | "cuda" | "cpu") {
-        return Err("backend must be one of l0, vulkan, cuda, cpu".into());
+    if !matches!(backend.as_str(), "auto" | "l0" | "vulkan" | "cuda" | "hip" | "cpu") {
+        return Err("backend must be one of auto, l0, vulkan, cuda, hip, cpu".into());
     }
+    // "auto" stays as-is: backend::resolve (per job) picks the real backend.
+    let backend_name = backend.clone();
     let model = model.unwrap_or_else(|| random_model(&cfg));
     if !model.exists() {
         return Err(format!("model not found: {}", model.display()));
@@ -187,7 +189,7 @@ fn parse_txt2img(app: &AppState, body: &str, content_type: Option<&str>) -> Resu
         schedule,
         clip_skip: 1,
         text_encoder2: String::new(),
-        backend,
+        backend: Some(backend_name),
         batch,
         init_image: None,
         strength: 1.0,
@@ -572,7 +574,7 @@ fn job_json(j: &Job) -> serde_json::Value {
         "w": j.args.w,
         "h": j.args.h,
         "schedule": j.args.schedule,
-        "backend": j.args.backend,
+        "backend": j.args.backend_name(),
         "batch": j.args.batch,
         "outputs": j.outputs,
         "waiting_secs": j.submitted.elapsed().as_secs(),

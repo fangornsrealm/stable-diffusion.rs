@@ -9,6 +9,28 @@
 use anyhow::Result;
 use rayon::prelude::*;
 
+/// Debug aid: a call-site tag ("ops.rs:LINE") for the SDRSC_CUDA_TRACE logging, empty otherwise.
+macro_rules! trace {
+    ($kind:expr) => {
+        if std::env::var_os("SDRSC_CUDA_TRACE").is_some() {
+            format!("{}:{}+{}", file!(), line!(), $kind)
+        } else {
+            String::new()
+        }
+    };
+}
+
+/// Debug aid: the call site (file:line) of the current op, for SDRSC_CUDA_TRACE logging.
+macro_rules! trace {
+    ($kind:expr) => {
+        if std::env::var_os("SDRSC_CUDA_TRACE").is_some() {
+            format!("{}:{}+{}", file!(), line!(), $kind)
+        } else {
+            String::new()
+        }
+    };
+}
+
 /// One dense f32 activation tensor.
 #[derive(Debug, Clone)]
 pub struct Act {
@@ -112,6 +134,11 @@ impl CpuEngine {
         out.data.par_iter_mut().enumerate().for_each(|(oi, o)| {
             let r = oi / n;
             let j = oi % n;
+            // The reduction axis is the *activation* row length k, NOT the weight's `cols`: a Weight
+            // can carry fewer values than rows*cols (a re-viewed conv weight, a quantized GGUF
+            // tensor), and reducing over `cols` read past the row end and silently truncated — the
+            // CPU-vs-GPU "mismatch" that sent this investigation down the CUDA-fault path was this
+            // reference's bug, not the kernel's. Clamp every slice to what the buffers hold.
             let xr_start = (r * k).min(x_len);
             let xr_end = (xr_start + k).min(x_len);
             let xr = &x.data[xr_start..xr_end];
@@ -307,6 +334,7 @@ impl L0Engine {
         self.wedged.store(true, std::sync::atomic::Ordering::Relaxed);
         self.l0.mark_wedged();
         eprintln!("sdrsc: L0 device lost — falling back to CPU for the rest of the run");
+        crate::backend::blacklist("l0");
     }
 
     /// Upload inputs, run one kernel, copy the result out.
@@ -442,10 +470,11 @@ impl Engine for L0Engine {
 pub struct CudaEngine {
     cu: crate::cuda::Cuda,
     wedged: std::sync::atomic::AtomicBool,
-    /// Resident device copies of the weight matrices, by `Weight::id`. The gemm path uploads each
-    /// weight once and keeps it on the card; without this every gemm paid a full weight upload (the
-    /// 49408x768 text-encoder matrix is 151 MB per call — minutes per image).
-    weights: std::sync::Mutex<std::collections::HashMap<usize, cudarc::driver::CudaSlice<f32>>>,
+    /// Resident device copies of the weight matrices, keyed by (id, len). The length is part of the
+    /// key because a conv re-view (unet.rs) reuses the original weight's `id` with different dims,
+    /// and quantized GGUF weights can carry fewer values than rows*cols — two logically-distinct
+    /// tensors may share an id, and caching by id alone served a stale buffer (wrong results).
+    weights: std::sync::Mutex<std::collections::HashMap<(usize, usize), cudarc::driver::CudaSlice<f32>>>,
     /// Per-op timing (SDRSC_CUDA_DEBUG): calls and total time per kernel name.
     timing: std::sync::Mutex<std::collections::HashMap<&'static str, (u64, std::time::Duration)>>,
 }
@@ -506,21 +535,22 @@ impl CudaEngine {
         let m = x.dims[x.dims.len() - 2];
         let n = w.rows;
         let k = x.dims[x.dims.len() - 1];
-        self.cu.run1_dump("gemm", &[&x.data, &bias_data], &[m as u64, n as u64, k as u64, has_bias], out_len, ceil_div(m, 8) as u32, 256)
+        self.cu.run1_dump("gemm", &[&x.data, &bias_data], &[m as u64, n as u64, k as u64, w.cols as u64, has_bias, out_len as u64], out_len, ceil_div(m, 8) as u32, 256)
     }
 
     /// The resident device copy of `w`, uploading it on first use. Keyed by the weight's identity
     /// (`Weight::id`); the host `data` stays the source of truth for the CPU fallback.
     fn weight_buf(&self, w: &Weight) -> Option<cudarc::driver::CudaSlice<f32>> {
+        let key = (w.id, w.data.len());
         {
             let cache = self.weights.lock().unwrap();
-            if let Some(b) = cache.get(&w.id) {
+            if let Some(b) = cache.get(&key) {
                 return Some(b.clone());
             }
         }
         match self.cu.upload_f32(&w.data) {
             Ok(b) => {
-                self.weights.lock().unwrap().insert(w.id, b.clone());
+                self.weights.lock().unwrap().insert(key, b.clone());
                 Some(b)
             }
             Err(_) => None,
@@ -535,10 +565,14 @@ impl CudaEngine {
         self.wedged.store(true, std::sync::atomic::Ordering::Relaxed);
         self.cu.mark_wedged();
         eprintln!("sdrsc: CUDA error — falling back to CPU for the rest of the run");
+        crate::backend::blacklist("cuda");
     }
 
     /// Upload inputs, run one kernel, copy the result out — the mirror of L0Engine::run1 / VulkanEngine::run1.
-    fn run1(&self, name: &'static str, ins: &[&[f32]], scalars: &[u64], out_len: usize, groups: u32) -> Vec<f32> {
+    fn run1(&self, trace: String, name: &'static str, ins: &[&[f32]], scalars: &[u64], out_len: usize, groups: u32) -> Vec<f32> {
+        if std::env::var_os("SDRSC_CUDA_TRACE").is_some() {
+            eprintln!("sdrsc: cuda trace {name} @ {trace}: grid={groups} ins={:?}", ins.iter().map(|d| d.len()).collect::<Vec<_>>());
+        }
         match self.cu.run1(name, ins, scalars, out_len, groups, 256) {
             Ok(out) => out,
             Err(e) => {
@@ -591,8 +625,13 @@ impl Engine for CudaEngine {
             crate::cuda::Arg::Resident(&w_buf),
             crate::cuda::Arg::Host(&bias_data),
         ];
-        let res = match self.cu.run1_with_bufs("gemm", &args,
-                                           &[m as u64, n as u64, x.dims[x.dims.len() - 1] as u64, has_bias],
+        if std::env::var_os("SDRSC_CUDA_TRACE").is_some() {
+            eprintln!("sdrsc: cuda trace gemm @ {}:{}: m={} k={} n={} w.id={} w.len={} grid={}",
+                file!(), line!(), m, x.dims[x.dims.len() - 1], n, w.id, w.data.len(), ceil_div(m, 8));
+        }
+        let verify = std::env::var_os("SDRSC_CUDA_VERIFY").is_some();
+        let res = match self.cu.run1_with_bufs(trace!("gemm"), "gemm", &args,
+                                           &[m as u64, n as u64, x.dims[x.dims.len() - 1] as u64, w.cols as u64, has_bias, out.data.len() as u64],
                                            out.data.len(), ceil_div(m, 8) as u32, 256) {
             Ok(r) => r,
             Err(e) => {
@@ -605,13 +644,42 @@ impl Engine for CudaEngine {
         };
         self.timed("gemm", t0.elapsed());
         if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.gemm(x, w, bias, out); }
+        if verify {
+            let mut refout = Act::zeros(&[m, n]);
+            CpuEngine.gemm(x, w, bias, &mut refout);
+            let bad = out.data.iter().zip(refout.data.iter()).filter(|p| { let (a, b) = *p; !((a - b).abs() <= 1e-2 + 1e-2 * b.abs()) }).count();
+            eprintln!("sdrsc: cuda verify gemm m={} k={} n={}: mismatched={}/{} w.len={} w.id={} x.len={} out.len={}",
+                m, x.dims[x.dims.len()-1], n, bad, out.data.len(), w.data.len(), w.id, x.data.len(), out.data.len());
+            if bad > 0 {
+                // dump the first few mismatches
+                for (i, (a, b)) in out.data.iter().zip(refout.data.iter()).enumerate() {
+                    if !((a - b).abs() <= 1e-2 + 1e-2 * b.abs()) {
+                        eprintln!("sdrsc:   first mismatch at {i}: gpu={a} cpu={b} (row {}, col {})", i / n, i % n);
+                        break;
+                    }
+                }
+                if std::env::var_os("SDRSC_DUMP_OPERANDS").is_some() {
+                    let dir = "/tmp/alter-zero-1028/18f562b46c06011b-784/scratchpad";
+                    let dump = |name: &str, v: &[f32]| {
+                        let mut b = Vec::with_capacity(v.len() * 4);
+                        for x in v { b.extend_from_slice(&x.to_le_bytes()); }
+                        std::fs::write(format!("{dir}/{name}.f32"), &b).ok();
+                    };
+                    dump("op_x", &x.data);
+                    dump("op_w", &w.data);
+                    dump("op_out_gpu", &out.data);
+                    dump("op_out_cpu", &refout.data);
+                    eprintln!("sdrsc: dumped operands (m={m} k={} n={})", x.dims[x.dims.len()-1], n);
+                }
+            }
+        }
     }
 
     fn gelu(&self, x: &Act, out: &mut Act) {
         if self.is_wedged() {
             return CpuEngine.gelu(x, out);
         }
-        let res = self.run1("gelu", &[&x.data], &[out.data.len() as u64], out.data.len(), ceil_div(out.data.len(), 256) as u32);
+        let res = self.run1(trace!("gelu"), "gelu", &[&x.data], &[out.data.len() as u64], out.data.len(), ceil_div(out.data.len(), 256) as u32);
         if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.gelu(x, out); }
     }
 
@@ -619,7 +687,7 @@ impl Engine for CudaEngine {
         if self.is_wedged() {
             return CpuEngine.silu(x, out);
         }
-        let res = self.run1("silu_k", &[&x.data], &[out.data.len() as u64], out.data.len(), ceil_div(out.data.len(), 256) as u32);
+        let res = self.run1(trace!("silu_k"), "silu_k", &[&x.data], &[out.data.len() as u64], out.data.len(), ceil_div(out.data.len(), 256) as u32);
         if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.silu(x, out); }
     }
 
@@ -627,7 +695,7 @@ impl Engine for CudaEngine {
         if self.is_wedged() {
             return CpuEngine.silu_mul(a, b, out);
         }
-        let res = self.run1("silu_mul_k", &[&a.data, &b.data], &[out.data.len() as u64],
+        let res = self.run1(trace!("silu_mul_k"), "silu_mul_k", &[&a.data, &b.data], &[out.data.len() as u64],
                             out.data.len(), ceil_div(out.data.len(), 256) as u32);
         if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.silu_mul(a, b, out); }
     }
@@ -638,7 +706,7 @@ impl Engine for CudaEngine {
         }
         let cols = *x.dims.last().unwrap();
         let rows = x.len() / cols;
-        let res = self.run1("norm_rows", &[&x.data],
+        let res = self.run1(trace!("norm_rows"), "norm_rows", &[&x.data],
                             &[rows as u64, cols as u64, eps.to_bits() as u64],
                             out.data.len(), rows as u32);
         if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.norm_rows(x, eps, out); }
@@ -649,7 +717,7 @@ impl Engine for CudaEngine {
             return CpuEngine.lincomb(a, x, b, z, out);
         }
         let t0 = std::time::Instant::now();
-        let res = self.run1("lincomb", &[&x.data, &z.data],
+        let res = self.run1(trace!("lincomb"), "lincomb", &[&x.data, &z.data],
                             &[out.data.len() as u64, a.to_bits() as u64, b.to_bits() as u64],
                             out.data.len(), ceil_div(out.data.len(), 256) as u32);
         if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.lincomb(a, x, b, z, out); }
@@ -663,7 +731,7 @@ impl Engine for CudaEngine {
         let (nk, nhk) = (k.dims[1], k.dims[2]);
         let scale = 1.0 / (hd as f32).sqrt();
         let t0 = std::time::Instant::now();
-        let res = self.run1("attn", &[&q.data, &k.data, &v.data],
+        let res = self.run1(trace!("attn"), "attn", &[&q.data, &k.data, &v.data],
                             &[nhq as u64, nhk as u64, nq as u64, nk as u64, hd as u64, scale.to_bits() as u64],
                             out.data.len(), (b * nq) as u32);
         self.timed("attn", t0.elapsed());
@@ -705,6 +773,7 @@ impl HipEngine {
         self.wedged.store(true, std::sync::atomic::Ordering::Relaxed);
         self.hip.mark_wedged();
         eprintln!("sdrsc: HIP error — falling back to CPU for the rest of the run");
+        crate::backend::blacklist("hip");
     }
 
     /// The resident device copy of `w`, uploading it on first use.
@@ -889,6 +958,7 @@ impl VulkanEngine {
         self.wedged.store(true, std::sync::atomic::Ordering::Relaxed);
         self.vk.mark_wedged();
         eprintln!("sdrsc: Vulkan device lost — falling back to CPU for the rest of the run");
+        crate::backend::blacklist("vulkan");
     }
 
     /// Upload inputs, run one kernel, copy the result out (the mirror of L0Engine::run1).

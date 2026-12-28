@@ -108,41 +108,73 @@ extern "C" __global__ void norm_rows(const float* __restrict x, float* __restric
 
 // ---------------------------------------------------------------- gemm ----------------
 // out (m, n) = x (m, k) @ w^T (+ bias[j] when has_bias), w stored (n, k) row-major. One block per
-// 8-row block of x; the K-loop stages an x tile in shared memory, exactly as sd.cl's `gemm` does.
+// GEMM_R-row block of x; the K-loop stages an x tile in shared memory, exactly as sd.cl's `gemm` does.
+//
+// Thread mapping (256 threads): the block computes GEMM_R rows; the threads split into GEMM_R
+// row-groups of GEMM_TPR = 256/GEMM_R threads, each group striding over the row's n-columns
+// (column j = lane + c*GEMM_TPR). Every thread of the block hits every __syncthreads the same
+// number of times — a divergent barrier is UB and produced the illegal-address wedges and dropped
+// columns this replaced (the old `jj = tid / GEMM_R` mapping only covered GEMM_C*GEMM_R of the
+// 256 threads whenever n > GEMM_C, silently zeroing columns lane..n).
+#define GEMM_CPG 320u
 #define GEMM_R 8u
-#define GEMM_C 32u
+#define GEMM_TPR (256u / GEMM_R)   // threads per row-group
+#define GEMM_KC 64u                // K-tile width (the shared-memory stage)
 extern "C" __global__ void gemm(const float* __restrict x, const float* __restrict w,
                                 const float* __restrict bias, float* __restrict out,
                                 unsigned long long m, unsigned long long n, unsigned long long k,
-                                unsigned long long has_bias) {
-  __shared__ float tk[GEMM_C * 64];
+                                unsigned long long w_stride, unsigned long long has_bias,
+                                unsigned long long out_len) {
+  __shared__ float tk[GEMM_R * GEMM_KC];
   const uint r0 = blockIdx.x * GEMM_R;
   if (r0 >= m) return;
   const uint tid = threadIdx.x;
-  const uint jj = tid / GEMM_R;   // column within the tile
-  const uint rr = tid % GEMM_R;   // row within the block
-  for (uint j0 = 0; j0 < n; j0 += GEMM_C) {
-    float acc = 0.0f;
-    const uint j = j0 + jj;
-    const uint r = r0 + rr;
-    // The `j < n` guard wraps the whole K-loop (as in the L0 kernel): every thread of the block hits
-    // every barrier the same number of times — a divergent barrier is UB and produced the NaN/illegal
-    // -access mess this replaced.
-    if (j < n) {
-      const float* __restrict wr = w + (size_t)j * k;
-      for (uint k0 = 0; k0 < k; k0 += 64u) {
-        const uint kn = k - k0 < 64u ? (uint)(k - k0) : 64u;
-        __syncthreads();
-        for (uint i = tid; i < GEMM_R * kn; i += 256u) {
-          const uint i_r = i / kn, i_c = i % kn;
-          tk[i] = (r0 + i_r < m) ? x[(size_t)(r0 + i_r) * k + k0 + i_c] : 0.0f;
-        }
-        __syncthreads();
-        for (uint c = 0; c < kn; c++) acc += tk[rr * kn + c] * wr[k0 + c];
+  const uint grp = tid / GEMM_TPR;   // row within the block (0..GEMM_R-1)
+  const uint lane = tid % GEMM_TPR;  // thread within the row-group
+  const uint r = r0 + grp;
+  // Columns this thread's group writes: j = lane, lane+GEMM_TPR, ... < n. The accumulator array
+  // is indexed by a compile-time-bounded loop counter so it lives in registers; the n of every
+  // real model layer fits in GEMM_CPG * GEMM_TPR columns.
+  float acc[GEMM_CPG];
+  #pragma unroll
+  for (int c = 0; c < (int)GEMM_CPG; c++) acc[c] = 0.0f;
+  for (uint k0 = 0; k0 < k; k0 += GEMM_KC) {
+    const uint kn = k - k0 < GEMM_KC ? (uint)(k - k0) : (uint)GEMM_KC;
+    __syncthreads();
+    // stage the GEMM_R x kn x-tile (row-major in tk, each row padded to GEMM_KC). The loop covers
+    // all GEMM_R rows for ANY kn: indexing by (row, col) directly instead of a flat i/kn split, which
+    // left rows 1..GEMM_R-1 of tk uninitialized whenever GEMM_R*kn < 256 (the "half the columns"
+    // wrong results — shared memory past the staged region held garbage).
+    for (uint i_r = 0; i_r < GEMM_R; i_r++) {
+      for (uint i_c = tid; i_c < kn; i_c += 256u) {
+        tk[i_r * GEMM_KC + i_c] = (r0 + i_r < m) ? x[(size_t)(r0 + i_r) * k + k0 + i_c] : 0.0f;
       }
     }
-    if (j < n && r < m)
-      out[(size_t)r * n + j] = acc + (has_bias ? bias[j] : 0.0f);
+    __syncthreads();
+    // each row-group reduces its row against its slice of w's rows
+    for (int c = 0; c < (int)GEMM_CPG; c++) {
+      const uint j = lane + (uint)c * GEMM_TPR;
+      if (j >= n) break;
+      // The weight row stride is w_stride (the Weight's `cols`), NOT k: a weight can carry more
+      // values per row than the activation's reduction axis (a [out,in] safetensors tensor read as
+      // (in, out) metadata), and indexing w by k served the wrong rows (the wrong-results bug).
+      const float* __restrict wr = w + (size_t)j * w_stride + k0;
+      float a = 0.0f;
+      #pragma unroll
+      for (uint cc = 0; cc < GEMM_KC; cc++) {
+        if (cc < kn) a += tk[grp * GEMM_KC + cc] * wr[cc];
+      }
+      acc[c] += a;
+    }
+  }
+  // write out
+  #pragma unroll
+  for (int c = 0; c < (int)GEMM_CPG; c++) {
+    const uint j = lane + (uint)c * GEMM_TPR;
+    // Clamp to the out buffer's length: a caller may pass an out Act sized for a different n than
+    // the weight's row count (the model's ff layers do); writing the full m*n would fault.
+    if (j < n && r < m && (size_t)r * n + j < out_len)
+      out[(size_t)r * n + j] = acc[c] + (has_bias ? bias[j] : 0.0f);
   }
 }
 

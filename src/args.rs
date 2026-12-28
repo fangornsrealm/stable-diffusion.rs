@@ -40,9 +40,11 @@ pub struct Args {
     #[arg(long, default_value = "")]
     pub text_encoder2: String,
     /// Backend: l0 (Level Zero / Intel Arc), vulkan (Vulkan, via ash), cuda (NVIDIA, via cudarc),
-    /// hip (AMD/ROCm, via the HIP runtime) or cpu
-    #[arg(long, default_value = "l0")]
-    pub backend: String,
+    /// hip (AMD/ROCm, via the HIP runtime), cpu, or auto (probe the available backends, benchmark
+    /// them for speed + stability and persist the winner in the config). Omit to let the config's
+    /// persisted default decide.
+    #[arg(long)]
+    pub backend: Option<String>,
     /// Batch size
     #[arg(long, default_value_t = 1)]
     pub batch: u32,
@@ -72,6 +74,14 @@ pub struct Args {
 }
 
 impl Args {
+    /// The effective backend string, resolving an omitted `--backend` to `auto`.
+    pub fn backend_name(&self) -> &str {
+        self.backend.as_deref().unwrap_or("auto")
+    }
+    /// Whether the user asked for automatic backend selection (`--backend auto` or omitted).
+    pub fn is_auto_backend(&self) -> bool {
+        self.backend_name() == "auto"
+    }
     pub fn negative_prompt(&self) -> Option<String> {
         if self.negative_prompt.is_empty() {
             None
@@ -86,15 +96,15 @@ impl Args {
         None // BPE vocab lives inside the GGUF; no external file needed
     }
     pub fn use_gpu(&self) -> bool {
-        self.backend == "l0" || self.backend == "vulkan" || self.backend == "cuda" || self.backend == "hip"
+        matches!(self.backend_name(), "l0" | "vulkan" | "cuda" | "hip")
     }
     pub fn use_vulkan(&self) -> bool {
-        self.backend == "vulkan"
+        self.backend_name() == "vulkan"
     }
     pub fn use_cuda(&self) -> bool {
-        self.backend == "cuda"
+        self.backend_name() == "cuda"
     }
     pub fn use_hip(&self) -> bool {
-        self.backend == "hip"
+        self.backend_name() == "hip"
     }
 }

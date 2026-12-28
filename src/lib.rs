@@ -4,6 +4,7 @@
 //! Backends: `l0` (Level Zero on the Arc, default), `vulkan` (ash), `cuda` (NVIDIA, via cudarc) and `cpu`.
 
 pub mod args;
+pub mod backend;
 pub mod gguf;
 pub mod model_io;
 pub mod safetensors;
@@ -68,6 +69,10 @@ pub fn generate_from_args<F: FnMut(String)>(
 ) -> anyhow::Result<()> {
     let mut say = |s: String| on_event(s);
     let t0 = Instant::now();
+
+    // ---- backend: resolve `auto` / validate the pinned one ----
+    backend::resolve(&mut args);
+    say(format!("sdrsc: backend = {}", args.backend_name()));
 
     // ---- LoRA: parse <lora:name:weight> tags out of the prompts ----
     let mut lora_specs = lora::parse_lora_tags(&args.prompt);

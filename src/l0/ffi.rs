@@ -372,9 +372,9 @@ fn load_one(name: &str) -> anyhow::Result<Ze> {
 }
 
 /// Load the loader once per process. `SDRSC_L0` (a path or a name) replaces the whole list.
-pub fn load() -> &'static Ze {
+pub fn load() -> anyhow::Result<&'static Ze> {
     static Z: OnceLock<Ze> = OnceLock::new();
-    if let Some(z) = Z.get() { return z; }
+    if let Some(z) = Z.get() { return Ok(z); }
     let mut names = vec![
         "libze_loader.so.1".to_string(),
         "libze_loader.so".to_string(),
@@ -385,11 +385,16 @@ pub fn load() -> &'static Ze {
     let mut last = anyhow::anyhow!("L0 init");
     for n in &names {
         match load_one(n) {
-            Ok(z) => { let _ = Z.set(z); return Z.get().unwrap(); }
+            Ok(z) => {
+                let _ = Z.set(z);
+                return Z.get().ok_or_else(|| anyhow::anyhow!("L0 init race"));
+            }
             Err(e) => last = e,
         }
     }
-    Err(last).unwrap()
+    // No loader on this machine: make it an ordinary error so backend probing can skip l0
+    // (the benchmark treats a failed engine construction as "unavailable").
+    anyhow::bail!("no Level Zero loader available: {last}")
 }
 
 /// `ze_result` as an `anyhow::Error` naming the call and the raw code.

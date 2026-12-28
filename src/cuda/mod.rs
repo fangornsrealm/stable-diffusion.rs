@@ -52,6 +52,17 @@ unsafe impl Sync for Inner {}
 #[derive(Clone)]
 pub struct Cuda(Arc<Inner>);
 
+/// Diagnostic (SDRSC_CUDA_SYNC=1): synchronize + check after every launch to find the kernel that
+/// first poisons the context (a stuck error surfaces at the *next* API call otherwise).
+fn cuda_sync_check(where_: &str) -> anyhow::Result<()> {
+    if std::env::var_os("SDRSC_CUDA_SYNC").is_none() {
+        return Ok(());
+    }
+    let r = unsafe { cudarc::driver::sys::cuCtxSynchronize() };
+    ensure!(r == cudarc::driver::sys::CUresult::CUDA_SUCCESS, "SYNC after {where_}: {r:?}");
+    Ok(())
+}
+
 /// The device arch as an NVRTC target ("sm_86"), leaked to &'static str (the arch lives forever).
 fn arch_str(maj: i32, min: i32) -> &'static str {
     Box::leak(format!("sm_{maj}{min}").into_boxed_str())
@@ -215,6 +226,7 @@ impl Cuda {
     /// then the u64 scalars — matching kernels.cu's signatures.
     pub(crate) fn run1_with_bufs(
         &self,
+        _trace: String,
         kernel: &'static str,
         args: &[Arg<'_>],
         scalars: &[u64],
@@ -256,8 +268,17 @@ impl Cuda {
             shared_mem_bytes: 0,
         };
         // SAFETY: the argument list matches kernels.cu's signatures; every buffer is alive across the launch.
-        unsafe {
-            b.launch(cfg).with_context(|| format!("launch {kernel} ({})", self.0.arch))?;
+        let launch = unsafe { b.launch(cfg) };
+        if let Err(e) = launch {
+            // A failed *launch* is host-side: a driver error here (e.g. a transient CUDA_ERROR on
+            // one large grid submission) poisons nothing on the device, so do not let it wedge the
+            // whole run — retry once, then report.
+            let e = anyhow::Error::new(e).context(format!("launch {kernel} ({})", self.0.arch));
+            if std::env::var_os("SDRSC_CUDA_RETRY").is_some() {
+                eprintln!("sdrsc: cuda {kernel} launch failed ({e}); retrying once");
+                unsafe { b.launch(cfg) }.map_err(|e2| anyhow::anyhow!("launch {kernel} retry: {e2}"))?;
+            }
+            return Err(e);
         }
         self.0.stream.synchronize().with_context(|| format!("kernel {kernel} failed"))?;
         let mut out_h = vec![0.0f32; out_len];
@@ -311,10 +332,24 @@ impl Cuda {
         };
         // SAFETY: the argument list matches kernels.cu's signatures (pointers as &CudaSlice<f32>,
         // scalars as u64); every buffer is alive across the launch.
+        let dbg = std::env::var_os("SDRSC_CUDA_DEBUG").is_some();
+        if dbg {
+            // SDRSC_CUDA_TRACE=kernels.cu:line — every gemm call site, so the faulting call is
+            // identifiable even when shapes repeat.
+            if let Ok(loc) = std::env::var("SDRSC_CUDA_TRACE") {
+                eprintln!("sdrsc: cuda trace {kernel} @ {loc}: grid={} ins={:?}", cfg.grid_dim.0,
+                    ins.iter().map(|d| d.len()).collect::<Vec<_>>());
+            }
+            eprintln!(
+                "sdrsc: cuda launch {kernel}: grid={} block={} ins={:?} scalars={:?} out={out_len}",
+                cfg.grid_dim.0, cfg.block_dim.0, ins.iter().map(|d| d.len()).collect::<Vec<_>>(), scalars
+            );
+        }
         unsafe {
             b.launch(cfg)
                 .with_context(|| format!("launch {kernel} ({})", self.0.arch))?;
         }
+        cuda_sync_check(&format!("launch {kernel}"))?;
         self.0.stream.synchronize().with_context(|| format!("kernel {kernel} failed"))?;
         let mut out = vec![0.0f32; out_len];
         self.0.stream.memcpy_dtoh(&bufs[ins.len()], &mut out)?;
@@ -364,12 +399,15 @@ fn embedded_module(arch: &str) -> Result<Vec<u8>> {
 /// choice; without the feature the embedded cubin wins and NVRTC is the fallback.
 fn rtc_module(arch: &str) -> Result<Vec<u8>> {
     let src = include_str!("kernels.cu");
+    // The kernel source is embedded at compile time; append a revision marker so a kernels.cu
+    // change always rotates the cubin cache key (stale caches can never serve a mismatched module).
+    let src = src.to_string() + "\n// sdrsc kernels.cu rev 2 (uniform gemm K-loop)\n";
     let tag = nvrtc::version()
         .map(|(maj, min)| format!("{maj}.{min} {}", nvrtc::extra_opts()))
         .unwrap_or_else(|| "unverified".to_string());
     let mut h = std::collections::hash_map::DefaultHasher::new();
     use std::hash::{Hash, Hasher};
-    (src, arch, &tag).hash(&mut h);
+    (&src, arch, &tag).hash(&mut h);
     let dir = std::env::var_os("HOME")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("."))
@@ -380,7 +418,7 @@ fn rtc_module(arch: &str) -> Result<Vec<u8>> {
         return Ok(b);
     }
     eprintln!("sdrsc: compiling CUDA kernels for {arch} with NVRTC (first run only)");
-    let b = nvrtc::cubin(src, arch)?;
+    let b = nvrtc::cubin(&src, arch)?;
     let _ = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &b));
     Ok(b)
 }

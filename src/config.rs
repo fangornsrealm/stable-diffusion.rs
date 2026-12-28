@@ -121,6 +121,10 @@ pub struct Config {
     pub models_dir: PathBuf,
     /// Generation defaults offered to the WebUI.
     pub defaults: DefaultsConfig,
+    /// Backends that wedged during a real run and should not be auto-selected again.
+    /// Maintained by the auto backend selection (`src/backend.rs`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backend_blacklist: Vec<String>,
 }
 
 impl Default for Config {
@@ -130,6 +134,7 @@ impl Default for Config {
             model_dirs: Vec::new(),
             models_dir: default_models_dir(),
             defaults: DefaultsConfig::default(),
+            backend_blacklist: Vec::new(),
         }
     }
 }
