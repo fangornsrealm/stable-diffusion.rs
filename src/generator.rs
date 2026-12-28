@@ -25,6 +25,11 @@ impl Generator {
         Ok(Generator { unet, vae })
     }
 
+    /// Apply LoRA-merged weights (from `lora::merge_loras`) to the UNet, in place.
+    pub fn set_lora_weights(&mut self, merged: std::collections::HashMap<String, crate::ops::Weight>) {
+        self.unet.apply_lora_weights(&merged);
+    }
+
     /// Run the full pipeline; returns the decoded RGB image.
     pub fn generate(&mut self, ctx: &mut RunContext) -> Result<RgbImage> {
         let imgs = self.generate_batch(ctx)?;
@@ -133,7 +138,7 @@ impl Generator {
             let c_in = 1.0f32 / ((sigma * sigma + 1.0f32).sqrt());
             let mut x_in = Act::from(&x.dims, x.data.par_iter().map(|v| v * c_in).collect());
             let t_fwd = std::time::Instant::now();
-            self.unet.forward(eng, &x_in, t_emb_val, &ctx_act, &mut eps);
+            self.unet.forward_y(eng, &x_in, t_emb_val, &ctx_act, ctx.sdxl_y(), &mut eps);
             if i == 0 {
                 if let Ok(p) = std::env::var("SDRSC_DUMP_EPS0") {
                     let bytes: Vec<u8> = eps.data.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -154,7 +159,7 @@ impl Generator {
                 if let Some(u) = uncond.as_ref() {
                     let mut eps_u = Act::zeros(&x.dims);
                     let uncond_act = Act::from(&[1, u.seq, u.dim], u.data.clone());
-                    self.unet.forward(eng, &x_in, t_emb_val, &uncond_act, &mut eps_u);
+                    self.unet.forward_y(eng, &x_in, t_emb_val, &uncond_act, ctx.sdxl_y(), &mut eps_u);
                     eps.data.par_iter_mut().zip(eps_u.data.par_iter()).for_each(|(e, ee)| {
                         *e = *ee + cfg * (*e - *ee);
                     });

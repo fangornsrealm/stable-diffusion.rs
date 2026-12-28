@@ -27,11 +27,11 @@ pub const PAD: u32 = 0;
 
 pub struct ClipTokenizer {
     /// token string -> vocab id (structural CLIP vocab, 49408 entries)
-    to_id: HashMap<String, u32>,
+    pub to_id: HashMap<String, u32>,
     /// merge rank: (left, right) -> rank
     ranks: HashMap<(String, String), u32>,
     /// byte value -> its CLIP unicode token string (C++ `bytes_to_unicode` order)
-    byte_encoder: [String; 256],
+    pub byte_encoder: [String; 256],
 }
 
 impl ClipTokenizer {
@@ -139,7 +139,7 @@ impl ClipTokenizer {
 
     /// Standard BPE: repeatedly merge the lowest-ranked pair that exists in the merge table.
     /// O(n^2) in the token count — trivial for a single word's byte tokens.
-    fn bpe(&self, tokens: &[String]) -> Vec<String> {
+    pub fn bpe(&self, tokens: &[String]) -> Vec<String> {
         let mut cur: Vec<String> = tokens.to_vec();
         if cur.len() < 2 {
             return cur;
@@ -215,7 +215,7 @@ fn is_digit(c: char) -> bool {
 /// Regex-equivalent of `(?i:'s|'t|'re|'ve|'m|'ll|'d)|\p{L}+|\p{N}|[^\s\p{L}\p{N}]+`.
 /// (A hand-written scanner keeps us dependency-free; the regex's alternation order
 /// gives the contractions priority.)
-fn split_words(text: &str) -> Vec<String> {
+pub fn split_words(text: &str) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     let mut words: Vec<String> = Vec::new();
     let mut i = 0usize;

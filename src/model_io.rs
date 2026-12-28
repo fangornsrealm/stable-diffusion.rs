@@ -201,6 +201,9 @@ pub struct RunContext {
     /// CLIP text-encoder hidden dim (768 = SD1.x, 1024 = SD2.x). Set when the text
     /// encoder loads; drives the beta schedule family in the scheduler.
     clip_dim: Option<usize>,
+    /// SDXL size-conditioning vector y (2816 = pooled 1280 + 3 x timestep_embedding(256)).
+    /// None for non-SDXL models.
+    sdxl_y: Option<Vec<f32>>,
 }
 
 impl RunContext {
@@ -216,7 +219,7 @@ impl RunContext {
         } else {
             Box::new(CpuEngine)
         };
-        Ok(RunContext { opt, engine, cond: None, uncond: None, clip_dim: None })
+        Ok(RunContext { opt, engine, cond: None, uncond: None, clip_dim: None, sdxl_y: None })
     }
     pub fn set_clip_dim(&mut self, dim: usize) {
         self.clip_dim = Some(dim);
@@ -232,6 +235,8 @@ impl RunContext {
     }
     pub fn cond(&self) -> Option<&crate::tensor::Embeddings> { self.cond.as_ref() }
     pub fn uncond(&self) -> Option<&crate::tensor::Embeddings> { self.uncond.as_ref() }
+    pub fn set_sdxl_y(&mut self, y: Vec<f32>) { self.sdxl_y = Some(y); }
+    pub fn sdxl_y(&self) -> Option<&[f32]> { self.sdxl_y.as_deref() }
 }
 
 /// Save an RGB image (png by extension).

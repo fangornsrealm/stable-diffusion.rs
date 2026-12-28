@@ -83,24 +83,24 @@ pub struct TensorRef<'a> {
 
 impl<'a> TensorRef<'a> {
     /// Interpret as f32 slice (quantized types are NOT dequantized here — see `ops::dequant_to_f32`).
-    pub fn as_f32(&self) -> &[f32] {
+    pub fn as_f32(&self) -> Vec<f32> {
         if self.info.ty != Type::F32 {
-            return &[];
+            return Vec::new();
         }
-        bytemap_f32(self.data)
+        bytemap(self.data)
     }
-    pub fn as_f16(&self) -> &[half::f16] {
+    pub fn as_f16(&self) -> Vec<half::f16> {
         if self.info.ty != Type::F16 {
-            return &[];
+            return Vec::new();
         }
-        bytemap_f16(self.data)
+        bytemap(self.data)
     }
     /// Interpret as bfloat16 (u16 bits); see `Type::BF16`.
-    pub fn as_bf16(&self) -> &[u16] {
+    pub fn as_bf16(&self) -> Vec<u16> {
         if self.info.ty != Type::BF16 {
-            return &[];
+            return Vec::new();
         }
-        bytemap_u16(self.data)
+        bytemap(self.data)
     }
     /// A borrowed f32 view of the tensor, whatever its element type: F32 reinterprets, F16/BF16 widen.
     /// (The safetensors world ships F64 tensors — merge artifacts — which must be narrowed, not
@@ -126,17 +126,23 @@ impl<'a> TensorRef<'a> {
     }
 }
 
-fn bytemap_f32(b: &[u8]) -> &[f32] {
-    use std::slice;
-    unsafe { slice::from_raw_parts(b.as_ptr() as *const f32, b.len() / 4) }
-}
-fn bytemap_f16(b: &[u8]) -> &[half::f16] {
-    use std::slice;
-    unsafe { slice::from_raw_parts(b.as_ptr() as *const half::f16, b.len() / 2) }
-}
-fn bytemap_u16(b: &[u8]) -> &[u16] {
-    use std::slice;
-    unsafe { slice::from_raw_parts(b.as_ptr() as *const u16, b.len() / 2) }
+/// Reinterpret a byte slice as `T`s. The slice is only zero-copy reinterpreted when it
+/// starts aligned for `T`; safetensors places tensors back-to-back with no padding, so
+/// an odd header length makes every tensor misaligned, and a misaligned `from_raw_parts`
+/// is UB (and trips the debug UB checks). Misaligned data is copied through unaligned
+/// reads instead.
+fn bytemap<T: Copy>(b: &[u8]) -> Vec<T> {
+    use std::mem::{align_of, size_of};
+    let n = b.len() / size_of::<T>();
+    if b.as_ptr().align_offset(align_of::<T>()) == 0 {
+        // SAFETY: pointer is aligned for T; n * size_of::<T>() <= b.len() <= isize::MAX.
+        unsafe { std::slice::from_raw_parts(b.as_ptr() as *const T, n).to_vec() }
+    } else {
+        // SAFETY: each read targets a fully in-bounds, but misaligned, T-sized range.
+        (0..n)
+            .map(|i| unsafe { std::ptr::read_unaligned(b.as_ptr().add(i * size_of::<T>()).cast::<T>()) })
+            .collect()
+    }
 }
 
 pub struct GgufFile {

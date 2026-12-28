@@ -8,6 +8,7 @@ use crate::ops::{Act, Weight};
 use crate::tensor::Embeddings;
 use crate::tokenizer::ClipTokenizer;
 use anyhow::{Result, ensure};
+use rayon::prelude::*;
 use std::path::Path;
 
 const N_CTX: usize = 77;
@@ -37,6 +38,54 @@ impl TextEncoder {
     /// CLIP hidden dim (768 = SD1.x, 1024 = SD2.x) — drives the scheduler's beta family.
     pub fn dim(&self) -> usize {
         self.dim
+    }
+
+    /// Apply LoRA-merged weights (from `lora::merge_loras`) to this encoder's layers,
+    /// in place. Keys are the base model's dotted tensor names (`*.weight`); we match
+    /// them against the encoder's own layer names and add the deltas. The folded
+    /// qkv weight (rows [0..dim)=q, [dim..2dim)=k, [2dim..3dim)=v) receives each
+    /// projection's delta into its own row block.
+    pub fn apply_lora_weights(&mut self, merged: &std::collections::HashMap<String, crate::ops::Weight>) {
+        if merged.is_empty() {
+            return;
+        }
+        let prefix = "cond_stage_model.transformer.text_model";
+        for (i, layer) in self.layers.iter_mut().enumerate() {
+            let p = format!("{prefix}.encoder.layers.{i}");
+            // qkv is folded (3*dim, dim): add q/k/v deltas into their row blocks.
+            let dim = self.dim;
+            add_block(&mut layer.qkv.0, merged, &format!("{p}.self_attn.q_proj.weight"), 0, dim);
+            add_block(&mut layer.qkv.0, merged, &format!("{p}.self_attn.k_proj.weight"), dim, dim);
+            add_block(&mut layer.qkv.0, merged, &format!("{p}.self_attn.v_proj.weight"), 2 * dim, dim);
+            add_weight(&mut layer.out.0, merged, &format!("{p}.self_attn.out_proj.weight"));
+            add_weight(&mut layer.fc1.0, merged, &format!("{p}.mlp.fc1.weight"));
+            add_weight(&mut layer.fc2.0, merged, &format!("{p}.mlp.fc2.weight"));
+        }
+    }
+}
+
+/// Add a merged LoRA delta into a weight's rows [row0..row0+rows), if present.
+fn add_block(w: &mut crate::ops::Weight, merged: &std::collections::HashMap<String, crate::ops::Weight>, name: &str, row0: usize, rows: usize) {
+    if let Some(m) = merged.get(name) {
+        let cols = w.cols;
+        for r in 0..rows {
+            let src = (row0 + r) * cols;
+            let dst = r * cols;
+            if src + cols <= m.data.len() && dst + cols <= w.data.len() {
+                for c in 0..cols {
+                    w.data[dst + c] += m.data[src + c];
+                }
+            }
+        }
+    }
+}
+
+/// Add a merged LoRA delta into a whole weight, if present and shape-matched.
+fn add_weight(w: &mut crate::ops::Weight, merged: &std::collections::HashMap<String, crate::ops::Weight>, name: &str) {
+    if let Some(m) = merged.get(name) {
+        if m.data.len() == w.data.len() {
+            w.data.par_iter_mut().zip(m.data.par_iter()).for_each(|(a, b)| *a += *b);
+        }
     }
 }
 

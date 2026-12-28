@@ -38,16 +38,28 @@ impl Conv2d {
     pub fn from_gguf(file: &crate::model_io::ModelFile, base: &str, stride: usize) -> Result<Self> {
         let wt = file.require(&format!("{base}.weight"))?;
         let dims = &wt.info.dims;
-        ensure!(dims.len() == 4, "conv {base}: expected 4 dims, got {dims:?}");
-        // The two formats store the 4D conv weight in opposite orders: the GGUF (kh, kw, in_c,
-        // out_c) — transposed relative to torch — and safetensors the torch layout (out_c, in_c,
-        // kh, kw). The engine wants (out_c, in_c*k*k) row-major; the GGUF layout gets the element
+        // The two formats store conv weights in opposite orders: the GGUF (kh, kw, in_c, out_c) —
+        // transposed relative to torch — and safetensors the torch layout (out_c, in_c, kh, kw).
+        // The engine wants (out_c, in_c*k*k) row-major; the GGUF layout gets the element
         // permutation below, the torch layout is already (out_c, in_c*k*k) row-major.
-        let gguf = matches!(file, crate::model_io::ModelFile::Gguf(_));
-        let (kh, kw, in_c, out_c) = if gguf {
-            (dims[0] as usize, dims[1] as usize, dims[2] as usize, dims[3] as usize)
-        } else {
-            (dims[2] as usize, dims[3] as usize, dims[1] as usize, dims[0] as usize)
+        //
+        // Some tensors are 2D: diffusers/SDXL store the attention `proj_in`/`proj_out` as
+        // `Linear` (in_c, out_c), not Conv2d. Those are 1x1-kernel convs.
+        let (kh, kw, in_c, out_c, gguf) = match dims.len() {
+            2 => {
+                // torch Linear layout: (out_c, in_c)
+                let (out_c, in_c) = (dims[0] as usize, dims[1] as usize);
+                (1, 1, in_c, out_c, false)
+            }
+            4 => {
+                let gguf = matches!(file, crate::model_io::ModelFile::Gguf(_));
+                if gguf {
+                    (dims[0] as usize, dims[1] as usize, dims[2] as usize, dims[3] as usize, true)
+                } else {
+                    (dims[2] as usize, dims[3] as usize, dims[1] as usize, dims[0] as usize, false)
+                }
+            }
+            _ => bail!("conv {base}: expected 2 or 4 dims, got {dims:?}"),
         };
         ensure!(kh == kw, "conv {base}: non-square kernel");
         let data = to_f32(&wt)?;
@@ -581,6 +593,10 @@ impl UpSample {
 pub struct Unet {
     pub time_embed: (Linear, Linear),
     pub in_conv: Conv2d,
+    /// SDXL size conditioning: add_time_embed.0 (Linear 256->1280) + label_emb.0 (Linear 2816->1280).
+    /// None for SD1.x/SD2.x.
+    pub sdxl_add_time: Option<Linear>,
+    pub sdxl_label_emb: Option<Linear>,
     /// input blocks in order; each entry is Resnet | Attn | Down
     pub input_blocks: Vec<InputBlock>,
     pub middle: (ResBlock, Option<SpatialTransformer>, ResBlock),
@@ -597,6 +613,129 @@ pub enum InputBlock {
     Down(Conv2d),
 }
 
+impl Unet {
+    /// Apply LoRA-merged weights (from `lora::merge_loras`) to every conv/linear in
+    /// the UNet, in place. Keys are the base model's dotted tensor names
+    /// (`model.diffusion_model.*.weight`); we match them against the tensor names the
+    /// loader used for each block and add the deltas.
+    pub fn apply_lora_weights(&mut self, merged: &std::collections::HashMap<String, crate::ops::Weight>) {
+        if merged.is_empty() {
+            return;
+        }
+        let dm = "model.diffusion_model";
+        // time embed + SDXL conditioning linears
+        add_linear(&mut self.time_embed.0, merged, &format!("{dm}.time_embed.0.weight"));
+        add_linear(&mut self.time_embed.1, merged, &format!("{dm}.time_embed.2.weight"));
+        if let Some(at) = &mut self.sdxl_add_time {
+            add_linear(at, merged, &format!("{dm}.add_time_embed.0.weight"));
+        }
+        if let Some(le) = &mut self.sdxl_label_emb {
+            add_linear(le, merged, &format!("{dm}.label_emb.0.0.weight"));
+        }
+        add_conv(&mut self.in_conv, merged, &format!("{dm}.input_blocks.0.0"));
+        // input blocks
+        let mut input_attn = 0usize;
+        let mut input_res = 0usize;
+        let mut input_down = 0usize;
+        for blk in self.input_blocks.iter_mut() {
+            match blk {
+                InputBlock::Resnet(r) => {
+                    let base = format!("{dm}.input_blocks.{input_res}.0");
+                    apply_resblock(r, merged, &base);
+                    input_res += 1;
+                }
+                InputBlock::Attn(a) => {
+                    let base = format!("{dm}.input_blocks.{input_attn}.1");
+                    apply_spatial_transformer(a, merged, &base);
+                    input_attn += 1;
+                }
+                InputBlock::Down(d) => {
+                    let base = format!("{dm}.input_blocks.{input_down}.0.op");
+                    add_conv(d, merged, &base);
+                    input_down += 1;
+                }
+            }
+        }
+        // middle
+        let (pre, attn, post) = &mut self.middle;
+        apply_resblock(pre, merged, &format!("{dm}.middle_block.0"));
+        if let Some(a) = attn {
+            apply_spatial_transformer(a, merged, &format!("{dm}.middle_block.1"));
+        }
+        apply_resblock(post, merged, &format!("{dm}.middle_block.2"));
+        // output blocks
+        for (li, level) in self.output_blocks.iter_mut().enumerate() {
+            for (bi, blk) in level.iter_mut().enumerate() {
+                let base = format!("{dm}.output_blocks.{li}.{bi}");
+                match blk {
+                    OutputBlock::Resnet(r) => apply_resblock(r, merged, &base),
+                    OutputBlock::Attn(a) => apply_spatial_transformer(a, merged, &base),
+                    OutputBlock::Up(u) => add_conv(&mut u.conv, merged, &format!("{base}.conv")),
+                    OutputBlock::Down(d) => add_conv(d, merged, &base),
+                }
+            }
+        }
+        add_conv(&mut self.out_conv, merged, &format!("{dm}.out.2"));
+    }
+}
+
+/// Add a merged LoRA delta into a Conv2d's weight, if present.
+fn add_conv(c: &mut Conv2d, merged: &std::collections::HashMap<String, crate::ops::Weight>, base: &str) {
+    if let Some(m) = merged.get(&format!("{base}.weight")) {
+        if m.data.len() == c.w.data.len() {
+            c.w.data
+                .par_iter_mut()
+                .zip(m.data.par_iter())
+                .for_each(|(a, b)| *a += *b);
+        }
+    }
+}
+
+/// Add a merged LoRA delta into a Linear's weight, if present.
+fn add_linear(l: &mut Linear, merged: &std::collections::HashMap<String, crate::ops::Weight>, name: &str) {
+    if let Some(m) = merged.get(name) {
+        if m.data.len() == l.w.data.len() {
+            l.w.data.par_iter_mut().zip(m.data.par_iter()).for_each(|(a, b)| *a += *b);
+        }
+    }
+}
+
+/// Apply merged deltas to a ResBlock's convs.
+fn apply_resblock(r: &mut ResBlock, merged: &std::collections::HashMap<String, crate::ops::Weight>, base: &str) {
+    add_conv(&mut r.conv1, merged, &format!("{base}.in_layers.2"));
+    add_conv(&mut r.conv2, merged, &format!("{base}.out_layers.3"));
+    if let Some(sc) = &mut r.skip {
+        add_conv(sc, merged, &format!("{base}.skip_connection"));
+    }
+}
+
+/// Apply merged deltas to a SpatialTransformer's convs/linears. `base` is the
+/// transformer block's full dotted path (e.g. `model.diffusion_model.input_blocks.3.1`).
+fn apply_spatial_transformer(st: &mut SpatialTransformer, merged: &std::collections::HashMap<String, crate::ops::Weight>, base: &str) {
+    add_conv(&mut st.proj_in, merged, &format!("{base}.proj_in"));
+    add_conv(&mut st.proj_out, merged, &format!("{base}.proj_out"));
+    for (i, tb) in st.blocks.iter_mut().enumerate() {
+        let tb_base = format!("{base}.transformer_blocks.{i}");
+        apply_cross_attention(&mut tb.attn1, merged, &format!("{tb_base}.attn1"));
+        apply_cross_attention(&mut tb.attn2, merged, &format!("{tb_base}.attn2"));
+        apply_feed_forward(&mut tb.ff, merged, &format!("{tb_base}.ff"));
+    }
+}
+
+/// Apply merged deltas to a CrossAttention's q/k/v/out linears.
+fn apply_cross_attention(ca: &mut CrossAttention, merged: &std::collections::HashMap<String, crate::ops::Weight>, base: &str) {
+    add_linear(&mut ca.to_q, merged, &format!("{base}.to_q.weight"));
+    add_linear(&mut ca.to_k, merged, &format!("{base}.to_k.weight"));
+    add_linear(&mut ca.to_v, merged, &format!("{base}.to_v.weight"));
+    add_linear(&mut ca.to_out, merged, &format!("{base}.to_out.0.weight"));
+}
+
+/// Apply merged deltas to a FeedForward's linears.
+fn apply_feed_forward(ff: &mut FeedForward, merged: &std::collections::HashMap<String, crate::ops::Weight>, base: &str) {
+    add_linear(&mut ff.net0, merged, &format!("{base}.net.0.proj.weight"));
+    add_linear(&mut ff.net2, merged, &format!("{base}.net.2.weight"));
+}
+
 pub enum OutputBlock {
     Resnet(ResBlock),
     Attn(SpatialTransformer),
@@ -607,6 +746,17 @@ pub enum OutputBlock {
 impl Unet {
     pub fn load(file: &crate::model_io::ModelFile, _ctx: &RunContext) -> Result<Self> {
         let _t = std::time::Instant::now();
+        // SDXL size conditioning: add_time_embed.0 (256->1280) + label_emb.0 (2816->1280).
+        let sdxl_add_time = if file.has("model.diffusion_model.add_time_embed.0.weight") {
+            Some(Linear::from_gguf(file, "model.diffusion_model.add_time_embed.0")?)
+        } else {
+            None
+        };
+        let sdxl_label_emb = if file.has("model.diffusion_model.label_emb.0.0.weight") {
+            Some(Linear::from_gguf(file, "model.diffusion_model.label_emb.0.0")?)
+        } else {
+            None
+        };
         // time embedding
         let time_embed = (
             Linear::from_gguf(file, "model.diffusion_model.time_embed.0")?,
@@ -752,6 +902,8 @@ impl Unet {
         Ok(Unet {
             time_embed,
             in_conv,
+            sdxl_add_time,
+            sdxl_label_emb,
             input_blocks,
             middle,
             output_blocks,
@@ -764,9 +916,14 @@ impl Unet {
 
     /// Full forward. x: (B, 4, H, W) latents; t: scalar timestep; ctx: (B, 77, ctx_dim) text embeddings.
     pub fn forward(&self, eng: &dyn Engine, x: &Act, t: f32, ctx: &Act, out: &mut Act) {
+        self.forward_y(eng, x, t, ctx, None, out)
+    }
+
+    /// forward with the SDXL size-conditioning vector y (2816) for the label_emb path.
+    pub fn forward_y(&self, eng: &dyn Engine, x: &Act, t: f32, ctx: &Act, y: Option<&[f32]>, out: &mut Act) {
         // time embedding: sinusoidal (B, 320) -> linear -> silu -> linear -> (B, 1280)
         let b = x.dims[0];
-        let temb_dim = self.time_embed.0.w.cols; // in features of time_embed.0 (320)
+        let temb_dim = self.time_embed.0.w.cols; // in features of time_embed.0 (320 = SD1, 256 = SDXL)
         let _ = temb_dim;
         let mut t_emb = Act::zeros(&[b, temb_dim]);
         sinusoidal_embedding(t, b, temb_dim, &mut t_emb);
@@ -777,6 +934,34 @@ impl Unet {
         let mut emb = Act::zeros(&[b, self.time_embed.0.w.rows]);
         self.time_embed.0.forward(eng, &t_emb, &mut emb);
         silu_inplace(&mut emb);
+        // SDXL: add_time_embed (sinusoidal t -> 1280) + label_emb (size conditioning -> 1280),
+        // both silu'd and added to the time embedding before time_embed.2 (diffusers:
+        // emb = time_embed.2(silu(time_embed.0(sinusoidal) + silu(add_time_embed(...)) + silu(label_emb(...)))))
+        if let Some(at) = &self.sdxl_add_time {
+            let mut add = Act::zeros(&[b, at.w.rows]);
+            at.forward(eng, &t_emb, &mut add);
+            silu_inplace(&mut add);
+            for i in 0..emb.data.len() {
+                emb.data[i] += add.data.get(i).copied().unwrap_or(0.0);
+            }
+        }
+        if let Some(le) = &self.sdxl_label_emb {
+            // label_emb input: the SDXL size-conditioning vector y (2816 = pooled 1280 +
+            // 3 x timestep_embedding(256)); the generator builds it and passes it via ctx.
+            let inp_w = le.w.cols;
+            let mut label_in = Act::zeros(&[b, inp_w]);
+            if let Some(yv) = y {
+                for bi in 0..b {
+                    label_in.data[bi * inp_w..(bi + 1) * inp_w].copy_from_slice(&yv[..yv.len().min(inp_w)]);
+                }
+            }
+            let mut lout = Act::zeros(&[b, le.w.rows]);
+            le.forward(eng, &label_in, &mut lout);
+            silu_inplace(&mut lout);
+            for i in 0..emb.data.len() {
+                emb.data[i] += lout.data.get(i).copied().unwrap_or(0.0);
+            }
+        }
         let mut emb2 = Act::zeros(&[b, self.time_embed.1.w.rows]);
         self.time_embed.1.forward(eng, &emb, &mut emb2);
         if let Ok(p) = std::env::var("SDRSC_DUMP_EMB2") {

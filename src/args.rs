@@ -58,6 +58,17 @@ pub struct Args {
     /// Verbose progress per step
     #[arg(long, default_value_t = false)]
     pub verbose: bool,
+    /// LoRA files to apply (repeatable). Names are resolved against the configured
+    /// model directories; `<lora:name:weight>` entries in the prompt are applied too.
+    #[arg(long = "lora")]
+    pub loras: Vec<PathBuf>,
+    /// Upscale the output with this model (path or bare name resolved against the
+    /// model directories). Empty = no upscaling.
+    #[arg(long, default_value = "")]
+    pub upscale: String,
+    /// Upscale factor (the upscaler model's own scale wins when it defines one)
+    #[arg(long, default_value_t = 4)]
+    pub upscale_scale: u32,
 }
 
 impl Args {

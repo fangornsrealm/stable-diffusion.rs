@@ -193,6 +193,9 @@ fn parse_txt2img(app: &AppState, body: &str, content_type: Option<&str>) -> Resu
         strength: 1.0,
         save_latents: None,
         verbose: false,
+        loras: Vec::new(),
+        upscale: String::new(),
+        upscale_scale: 4,
     };
     Ok(Job {
         args,
