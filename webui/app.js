@@ -42,6 +42,7 @@
       $('cfgHost').value = CFG.server.host || '';
       $('cfgPort').value = CFG.server.port || '';
       $('cfgProxy').value = CFG.server.proxy || '';
+      $('cfgOutputDir').value = CFG.output_dir || '';
       $('configPath').textContent = CFG.config_path || '';
       const d = CFG.defaults || {};
       if (d.steps) { $('steps').value = d.steps; $('steps_num').value = d.steps; }
@@ -60,6 +61,7 @@
         port: parseInt($('cfgPort').value, 10) || 0,
         proxy: $('cfgProxy').value.trim(),
       },
+      output_dir: $('cfgOutputDir').value.trim(),
     };
     try {
       const r = await fetch('/api/config', {
@@ -75,39 +77,74 @@
     } catch (e) { addLogLocal('save failed: ' + e.message); }
   });
 
-  // ---------- models (grouped by type directory) ----------
+  // ---------- models (grouped by typed model directories, sd-next style) ----------
+  // model type per selectable model name (checkpoints / loras / upscalers / ...)
+  const MODEL_TYPE = new Map();
   let modelRandom = false;
+
+  function fillSelect(sel, entries, placeholder) {
+    const prev = sel.value;
+    sel.innerHTML = '';
+    let total = 0;
+    for (const g of entries) {
+      if (!g.models || g.models.length === 0) continue;
+      total += g.models.length;
+      const grp = document.createElement('optgroup');
+      grp.label = g.type + ' (' + g.dir + ')';
+      for (const m of g.models) {
+        const o = document.createElement('option');
+        o.value = m; o.textContent = m; o.title = g.dir;
+        MODEL_TYPE.set(m, g.type);
+        grp.appendChild(o);
+      }
+      sel.appendChild(grp);
+    }
+    if (total === 0 && placeholder) {
+      const o = document.createElement('option');
+      o.value = ''; o.textContent = placeholder;
+      sel.appendChild(o);
+    }
+    if (prev) sel.value = [...sel.options].some(o => o.value === prev) ? prev : sel.value;
+  }
+
   async function loadModels() {
     try {
       const r = await fetch('/api/models');
       const j = await r.json();
-      const sel = $('model');
-      const prev = sel.value;
-      sel.innerHTML = '';
-      const optRandom = document.createElement('option');
-      optRandom.value = 'random'; optRandom.textContent = '🎲 random';
-      sel.appendChild(optRandom);
-      let total = 0;
-      for (const g of j.groups || []) {
-        if (!g.models || g.models.length === 0) continue;
-        total += g.models.length;
-        const grp = document.createElement('optgroup');
-        grp.label = g.type + ' (' + g.dir + ')';
-        for (const m of g.models) {
-          const o = document.createElement('option');
-          o.value = m; o.textContent = m; o.title = g.dir;
-          grp.appendChild(o);
-        }
-        sel.appendChild(grp);
-      }
-      if (total === 0) {
-        const o = document.createElement('option');
-        o.value = ''; o.textContent = '(no models found — add dirs in config)';
-        sel.appendChild(o);
-      }
-      if (prev) sel.value = [...sel.options].some(o => o.value === prev) ? prev : sel.value;
-      if (modelRandom) sel.value = 'random';
+      const groups = j.groups || [];
+      fillSelect($('model'), groups.filter(g => g.type === 'checkpoints'), '(no models found — add dirs in config)');
+      fillSelect($('loraPicker'), groups.filter(g => g.type === 'loras'), '');
+      if (modelRandom) $('model').value = 'random';
+      fillUpscalers(groups);
     } catch (e) { console.error(e); }
+  }
+
+  // upscalers: dedicated group first, then anything from an upscaler-ish directory
+  function fillUpscalers(groups) {
+    const sel = $('upscale');
+    const prev = sel.value;
+    sel.innerHTML = '';
+    const none = document.createElement('option');
+    none.value = ''; none.textContent = '(none)';
+    sel.appendChild(none);
+    const addGroup = (label, names) => {
+      if (!names.length) return;
+      const grp = document.createElement('optgroup');
+      grp.label = label;
+      for (const n of names) {
+        const o = document.createElement('option');
+        o.value = n; o.textContent = n;
+        MODEL_TYPE.set(n, 'upscalers');
+        grp.appendChild(o);
+      }
+      sel.appendChild(grp);
+    };
+    const ups = [];
+    for (const g of groups) {
+      if (g.type === 'upscalers') ups.push(...(g.models || []));
+    }
+    addGroup('upscalers', ups);
+    if (prev) sel.value = [...sel.options].some(o => o.value === prev) ? prev : '';
   }
   $('modelRandom').addEventListener('click', () => {
     modelRandom = !modelRandom;
@@ -149,6 +186,45 @@
     if (last) $('seed').value = last;
   });
 
+  // ---------- LORA management ----------
+  let activeLoras = JSON.parse(localStorage.getItem('sdrsc.loras') || '[]');
+  function saveLoras() {
+    localStorage.setItem('sdrsc.loras', JSON.stringify(activeLoras));
+    const ul = $('loraList');
+    ul.innerHTML = '';
+    for (const l of activeLoras) {
+      const li = document.createElement('li');
+      li.textContent = l.name;
+      li.title = 'click to remove';
+      li.addEventListener('click', () => {
+        activeLoras = activeLoras.filter(x => x !== l.name);
+        saveLoras();
+      });
+      ul.appendChild(li);
+    }
+    if (!activeLoras.length) {
+      const li = document.createElement('li');
+      li.className = 'infotext';
+      li.textContent = '(none — pick LORAs above and press ＋ Add)';
+      ul.appendChild(li);
+    }
+  }
+  $('loraAdd').addEventListener('click', () => {
+    const strength = parseFloat($('loraStrength').value);
+    for (const o of $('loraPicker').selectedOptions) {
+      if (!activeLoras.includes(o.value)) activeLoras.push(o.value);
+    }
+    void strength;
+    saveLoras();
+  });
+  $('loraRemove').addEventListener('click', () => {
+    const sel = new Set([...$('loraPicker').selectedOptions].map(o => o.value));
+    activeLoras = activeLoras.filter(n => !sel.has(n));
+    saveLoras();
+  });
+  $('loraClear').addEventListener('click', () => { activeLoras = []; saveLoras(); });
+  saveLoras();
+
   // ---------- clear ----------
   $('clearAll').addEventListener('click', () => {
     $('prompt').value = ''; $('negative_prompt').value = ''; $('seed').value = '-1';
@@ -184,12 +260,21 @@
   function currentParams() {
     let seed = $('seed').value.trim();
     if (seed === '' ) seed = '-1';
+    const modelName = modelRandom ? 'random' : $('model').value;
+    let strength = parseFloat($('loraStrength').value);
+    if (isNaN(strength) || strength < 0) strength = 1.0;
     return {
       prompt: $('prompt').value,
       negative_prompt: $('negative_prompt').value,
-      model: modelRandom ? 'random' : $('model').value,
+      model: modelName,
+      model_type: MODEL_TYPE.get(modelName) || 'checkpoints',
       backend: $('backend').value,
       schedule: $('schedule').value,
+      upscale: $('upscale').value,
+      upscale_scale: parseInt($('upscaleScale').value, 10) || 4,
+      loras: activeLoras.map(name => ({ name, strength })),
+      lora_strength: strength,
+      output_dir: $('cfgOutputDir').value.trim(),
       steps: parseInt($('steps').value, 10) || 1,
       cfg_scale: parseFloat($('cfg_scale').value) || 1,
       w: parseInt($('w').value, 10) || 8,

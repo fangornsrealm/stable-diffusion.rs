@@ -51,6 +51,31 @@
       <div class="row">
         <label class="gr-input-label" for="schedule">Sampler / Schedule</label>
         <select id="schedule" class="gr-input"></select>
+        <label class="gr-input-label" for="upscale" title="upscale model (esrgan / realesrgan / swinir / ...)">Upscale model</label>
+        <select id="upscale" class="gr-input"></select>
+      </div>
+      <div class="row">
+        <label class="gr-input-label" for="upscaleScale" title="upscale factor requested (the model's own scale wins)">Upscale factor</label>
+        <input type="number" id="upscaleScale" class="gr-input num" value="4" min="1" max="8" title="requested factor; the upscaler model's native scale wins">
+        <span class="infotext">(model scale wins)</span>
+      </div>
+
+      <div class="gr-block-title border-b-2">LORAs</div>
+      <div class="row">
+        <select id="loraPicker" class="gr-input" size="5" multiple title="select LORAs (ctrl/shift-click for multiple)"></select>
+        <div class="lora-side">
+          <button id="loraAdd" class="gr-button" title="add selected LORAs to the active list">＋ Add</button>
+          <button id="loraRemove" class="gr-button" title="remove the selected active LORAs">－ Remove</button>
+          <button id="loraClear" class="gr-button" title="clear the active LORA list">✕ Clear</button>
+        </div>
+      </div>
+      <div class="row">
+        <span class="infotext">active:</span>
+        <ul id="loraList" class="lora-list"></ul>
+      </div>
+      <div class="row">
+        <label class="gr-input-label" for="loraStrength" title="LORA model strength applied to every active LORA">LORA strength</label>
+        <input type="number" id="loraStrength" class="gr-input num" value="1.0" min="0" max="10" step="0.1">
       </div>
 
       <div class="gr-block-title border-b-2">Size</div>
@@ -88,6 +113,10 @@
       <div class="row">
         <label class="gr-input-label" for="cfgProxy">Proxy</label>
         <input type="text" id="cfgProxy" class="gr-input" placeholder="(none)">
+      </div>
+      <div class="row">
+        <label class="gr-input-label" for="cfgOutputDir" title="directory generated images are written to">Output dir</label>
+        <input type="text" id="cfgOutputDir" class="gr-input" placeholder="~/Pictures/stable-diffusion.rs">
       </div>
       <div class="row">
         <button id="saveConfig" class="gr-button">Save settings</button>
