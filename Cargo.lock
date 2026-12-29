@@ -757,6 +757,7 @@ dependencies = [
  "axum",
  "clap",
  "cudarc",
+ "flate2",
  "getrandom",
  "half",
  "image",

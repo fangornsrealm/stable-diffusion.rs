@@ -10,23 +10,42 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// Conventional model-type subdirectories under the data dir.
-pub const MODEL_TYPES: &[&str] = &[
-    "checkpoints",
-    "diffusion_models",
-    "unet",
-    "text_encoder",
-    "text_encoders",
-    "clip",
-    "loras",
-    "lycoris",
-    "embeddings",
-    "vae",
-    "upscalers",
-    "controlnet",
-    "embeddings_extra",
-    "other",
+/// Conventional model-type subdirectories under the data dir. Each entry is a
+/// (type id, aliases) pair in the style of sd-next / stable-diffusion.cpp's
+/// `get_default_model_dir`: the first alias is the canonical directory name, the
+/// rest are matched case-insensitively against a directory's name so both the
+/// lowercase convention (checkpoints/, loras/, ...) and the sd-webui convention
+/// (Stable-diffusion/, Lora/, VAE-approx/, ...) resolve to the same type.
+pub const MODEL_TYPES: &[(&str, &[&str])] = &[
+    ("checkpoints", &["checkpoints", "stable-diffusion", "stable diffusion", "sd", "checkpoints_sdxl"]),
+    ("unet", &["unet", "diffusion_models", "diffusion-models", "unets"]),
+    ("text_encoder", &["text_encoder", "text_encoders", "text-encoder", "clip", "textualinversionembeddings"]),
+    ("loras", &["loras", "lora", "lycoris"]),
+    ("vae", &["vae", "vae-approx"]),
+    ("upscalers", &["upscalers", "upscaler", "esrgan", "realesrgan", "swinir", "scunet", "upscale"]),
+    ("embeddings", &["embeddings", "embedding", "hypernetworks"]),
+    ("controlnet", &["controlnet", "control"]),
+    ("other", &["other"]),
 ];
+
+/// The canonical type name for a directory name (case-insensitive); None for
+/// unrecognised directories (they are still scanned as `other`).
+pub fn model_type_for_dir(dir_name: &str) -> Option<&'static str> {
+    let n = dir_name.to_lowercase();
+    MODEL_TYPES
+        .iter()
+        .find(|(_, aliases)| aliases.contains(&n.as_str()))
+        .map(|(ty, _)| *ty)
+}
+
+/// The type name to use for a search dir: its own name mapped to a canonical
+/// type, falling back to the directory name itself.
+fn dir_type(dir: &Path) -> String {
+    dir.file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .map(|n| model_type_for_dir(&n).unwrap_or(&n).to_string())
+        .unwrap_or_else(|| "other".into())
+}
 
 fn home() -> PathBuf {
     std::env::var_os("HOME")
@@ -94,6 +113,8 @@ pub struct DefaultsConfig {
     pub seed: i64,
     /// Default batch size per job.
     pub batch: u32,
+    /// Output image extension for auto-named files (jpg default per the naming scheme).
+    pub output_ext: String,
 }
 
 impl Default for DefaultsConfig {
@@ -107,6 +128,7 @@ impl Default for DefaultsConfig {
             backend: "l0".into(),
             seed: -1,
             batch: 1,
+            output_ext: "jpg".into(),
         }
     }
 }
@@ -119,6 +141,8 @@ pub struct Config {
     pub model_dirs: Vec<PathBuf>,
     /// Root of the typed model tree; each child directory is a model type.
     pub models_dir: PathBuf,
+    /// Directory generated images are written to (default `~/Pictures/stable-diffusion.rs/`).
+    pub output_dir: PathBuf,
     /// Generation defaults offered to the WebUI.
     pub defaults: DefaultsConfig,
     /// Backends that wedged during a real run and should not be auto-selected again.
@@ -133,6 +157,7 @@ impl Default for Config {
             server: ServerConfig::default(),
             model_dirs: Vec::new(),
             models_dir: default_models_dir(),
+            output_dir: default_output_dir(),
             defaults: DefaultsConfig::default(),
             backend_blacklist: Vec::new(),
         }
@@ -158,15 +183,17 @@ impl Config {
         let dir = config_dir();
         fs::create_dir_all(&dir)?;
         let text = serde_yaml_ng::to_string(self)?;
-        let header = "# stable-diffusion.rs configuration\n# model_dirs are scanned in addition to the\n# typed subdirs of models_dir\n";
+        let header = "# stable-diffusion.rs configuration\n# model_dirs are scanned in addition to the\n# typed subdirs of models_dir\n# output_dir receives the generated images\n";
         fs::write(config_path(), format!("{header}{text}"))?;
         Ok(())
     }
 
-    /// All directories to scan for models: the typed subdirs of `models_dir` plus `model_dirs`.
+    /// All directories to scan for models: the typed subdirs of `models_dir`, the well-known
+    /// typed subdirs of the project-local `models/` tree (sd-webui convention), plus `model_dirs`.
     pub fn model_search_dirs(&self) -> Vec<PathBuf> {
-        let mut dirs = Vec::new();
-        if let Ok(rd) = fs::read_dir(&self.models_dir) {
+        let mut dirs = self.typed_dirs(&self.models_dir);
+        let proj_models = Path::new(env!("CARGO_MANIFEST_DIR")).join("models");
+        if let Ok(rd) = fs::read_dir(&proj_models) {
             for e in rd.flatten() {
                 let p = e.path();
                 if p.is_dir() {
@@ -182,6 +209,68 @@ impl Config {
         }
         dirs
     }
+
+    /// The typed subdirectories of a model root: one per canonical model type present
+    /// (matched case-insensitively against the sd-next style aliases).
+    fn typed_dirs(&self, root: &Path) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        if let Ok(rd) = fs::read_dir(root) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() && model_type_for_dir(&p.file_name().map(|s| s.to_string_lossy()).unwrap_or_default()).is_some() {
+                    dirs.push(p);
+                }
+            }
+        }
+        dirs
+    }
+
+    /// Look up a model of a specific type (sd-next style): a bare name is searched in the
+    /// search dirs whose directory maps to that type — first directly inside, then in any
+    /// nested subdirectory (the sd-next `--embeddings_dir`-style layout allows one level
+    /// of nesting). Paths containing `/` resolve as-is.
+    pub fn find_model_of_type(&self, ty: &str, name: &str) -> Option<PathBuf> {
+        let p = Path::new(name);
+        if p.is_absolute() || name.contains('/') {
+            let q = expand_tilde(p);
+            return q.exists().then_some(q);
+        }
+        let mut type_dirs: Vec<PathBuf> = self
+            .model_search_dirs()
+            .into_iter()
+            .filter(|d| dir_type(d) == ty)
+            .collect();
+        // unrecognised dirs are always scanned as `other`
+        if ty == "other" {
+            type_dirs = self.model_search_dirs();
+        }
+        let exts = ["", ".gguf", ".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".onnx"];
+        for dir in &type_dirs {
+            if let Ok(rd) = fs::read_dir(dir) {
+                let entries: Vec<_> = rd.flatten().collect();
+                // direct hits first
+                for e in &entries {
+                    let f = e.path();
+                    if f.is_file() && exts.iter().any(|x| f == dir.join(format!("{name}{x}"))) {
+                        return Some(f);
+                    }
+                }
+                // then one level of subdirectories
+                for sub in entries.into_iter().filter(|e| e.path().is_dir()) {
+                    let f = sub.path().join(name);
+                    if f.is_file() {
+                        return Some(f);
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+/// `~/Pictures/stable-diffusion.rs` — the default output directory for generated images.
+pub fn default_output_dir() -> PathBuf {
+    home().join("Pictures/stable-diffusion.rs")
 }
 
 /// Expand a leading `~` in a configured path.

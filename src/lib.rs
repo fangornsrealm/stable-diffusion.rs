@@ -8,6 +8,7 @@ pub mod backend;
 pub mod gguf;
 pub mod model_io;
 pub mod safetensors;
+pub mod pth;
 pub mod ops;
 pub mod scheduler;
 pub mod text_encoder;
@@ -77,23 +78,43 @@ pub fn generate_from_args<F: FnMut(String)>(
     // ---- LoRA: parse <lora:name:weight> tags out of the prompts ----
     let mut lora_specs = lora::parse_lora_tags(&args.prompt);
     lora_specs.extend(lora::parse_lora_tags(&args.negative_prompt));
-    // explicit --lora flags append (dedup by name, first weight wins)
-    for p in &args.loras {
-        let name = p
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| p.to_string_lossy().into_owned());
-        if !lora_specs.iter().any(|s| s.name == name) {
-            lora_specs.push(lora::LoraSpec { name: p.to_string_lossy().into_owned(), weight: 1.0 });
+    // explicit --lora flags / WebUI LORA picker entries append (dedup by name,
+    // first weight wins)
+    for (name, weight) in args
+        .loras
+        .iter()
+        .map(|p| (p.to_string_lossy().into_owned(), 1.0f32))
+        .chain(args.lora_specs.iter().map(|s| {
+            let (name, weight) = match s.rsplit_once('@') {
+                Some((n, w)) => (n.to_string(), w.parse::<f32>().unwrap_or(1.0)),
+                None => (s.clone(), 1.0),
+            };
+            (name, weight)
+        }))
+    {
+        if !lora_specs.iter().any(|sp| sp.name == name) {
+            lora_specs.push(lora::LoraSpec { name, weight });
         }
     }
     // strip the tags from the text the encoders see
     args.prompt = lora::strip_lora_tags(&args.prompt);
     args.negative_prompt = lora::strip_lora_tags(&args.negative_prompt);
 
-    say(format!("sdrsc: loading model {}", args.model.display()));
-    let file = model_io::ModelFile::open(&args.model)
-        .with_context(|| format!("open {}", args.model.display()))?;
+    // ---- model resolution (sd-next style typed lookup) ----
+    let cfg = crate::config::Config::load().unwrap_or_default();
+    let model_ref = args::ModelRef::parse(&args.model.to_string_lossy());
+    let model_path = model_ref.resolve(&cfg, "checkpoints").ok_or_else(|| {
+        anyhow::anyhow!(
+            "no checkpoint found for '{}': looked in the typed model dirs of {} and the project models/ tree",
+            if model_ref.name.is_empty() { "<empty>" } else { &model_ref.name },
+            cfg.models_dir.display()
+        )
+    })?;
+    args.model = model_path.clone();
+
+    say(format!("sdrsc: loading model {}", model_path.display()));
+    let file = model_io::ModelFile::open(&model_path)
+        .with_context(|| format!("open {}", model_path.display()))?;
     let ntensors = file.tensor_names().count();
     say(format!(
         "sdrsc: {} tensors, header in {:.2?}",
@@ -105,35 +126,24 @@ pub fn generate_from_args<F: FnMut(String)>(
     say(format!("sdrsc: backend = {}", ctx.engine.name()));
 
     // ---- LoRA merge: fold the low-rank deltas into the base weights ----
-    let cfg = crate::config::Config::load().unwrap_or_default();
-    let mut search_dirs = cfg.model_search_dirs();
-    // Always also search the well-known typed model dirs (loras, upscalers, ...) under
-    // the data dir, plus the project-local `models/` tree — the config's model_dirs may
-    // contain relative paths that don't resolve from the current directory.
-    let mut extra: Vec<std::path::PathBuf> = Vec::new();
-    let data_dir = cfg.models_dir.clone();
-    for t in ["loras", "lora", "upscalers", "checkpoints", "vae", "text_encoder", "text_encoders", "clip", "embeddings"] {
-        let p = data_dir.join(t);
-        if p.is_dir() {
-            extra.push(p);
-        }
-    }
-    let proj_models = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("models");
-    if proj_models.is_dir() {
-        extra.push(proj_models.clone());
-        for t in ["Lora", "loras", "upscalers", "Stable-diffusion", "VAE", "Text-encoder"] {
-            let p = proj_models.join(t);
-            if p.is_dir() {
-                extra.push(p);
+    // Resolve each LoRA against the typed lora directories only (sd-next style).
+    let lora_dirs: Vec<std::path::PathBuf> = {
+        let dirs: Vec<std::path::PathBuf> = cfg.model_search_dirs();
+        dirs.into_iter().filter(|d| crate::config::model_type_for_dir(&d.file_name().map(|s| s.to_string_lossy()).unwrap_or_default()).map_or(false, |t| t == "loras")).collect()
+    };
+    for spec in lora_specs.iter_mut() {
+        if !PathBuf::from(&spec.name).exists() {
+            let resolved = args::ModelRef::parse(&spec.name).resolve(&cfg, "loras");
+            if let Some(p) = resolved {
+                spec.name = p.to_string_lossy().into_owned();
             }
         }
     }
-    search_dirs.extend(extra);
     let merged_weights = if lora_specs.is_empty() {
         std::collections::HashMap::new()
     } else {
         say(format!("sdrsc: merging {} lora(s)", lora_specs.len()));
-        lora::merge_loras(&lora_specs, &file, &search_dirs)?
+        lora::merge_loras(&lora_specs, &file, &lora_dirs)?
     };
 
     // ---- text encoding ----
@@ -193,7 +203,9 @@ pub fn generate_from_args<F: FnMut(String)>(
     let imgs = if args.upscale.is_empty() {
         imgs
     } else {
-        let path = upscaler::resolve_upscaler(&args.upscale, &search_dirs);
+        let path = args::ModelRef::parse(&args.upscale)
+            .resolve(&cfg, "upscalers")
+            .ok_or_else(|| anyhow::anyhow!("no upscaler found for '{}'", args.upscale))?;
         say(format!("sdrsc: upscaling with {}", path.display()));
         let up_file = model_io::ModelFile::open(&path)
             .with_context(|| format!("open upscale model {}", path.display()))?;
@@ -212,22 +224,27 @@ pub fn generate_from_args<F: FnMut(String)>(
     };
 
     for (i, rgb) in imgs.iter().enumerate() {
-        // The WebUI passes output == "-" as a sentinel: it pre-assigned the real
-        // file name(s) and reads them back from the queue API. The CLI passes a
-        // real path; batch mode derives <stem>-<i><ext> from it.
+        // Output naming:
+        //   - output == "-" (the WebUI's auto-naming request): <number>-<ISO date>-<model>.jpg
+        //     in the configured output directory.
+        //   - a real path: used as-is (single) or with a <stem>-<i><ext> suffix (batch).
         let path = if args.output.as_os_str() == "-" {
-            PathBuf::from(format!(
-                "outputs/webui/{}-{}.png",
-                args.model
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "out".into()),
-                if imgs.len() == 1 {
-                    args.seed.to_string()
-                } else {
-                    format!("{}-{}", args.seed, i)
-                }
-            ))
+            let stem = args
+                .model
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "out".into());
+            let out_dir = crate::config::expand_tilde(&cfg.output_dir);
+            std::fs::create_dir_all(&out_dir)
+                .with_context(|| format!("create output dir {}", out_dir.display()))?;
+            let n = model_io::next_output_number(&out_dir);
+            let date = iso_date();
+            let name = if imgs.len() == 1 {
+                format!("{n}-{date}-{stem}.jpg")
+            } else {
+                format!("{n}-{date}-{stem}-{i}.jpg")
+            };
+            out_dir.join(name)
         } else if imgs.len() == 1 {
             args.out_path().to_path_buf()
         } else {
@@ -256,6 +273,43 @@ pub fn generate_from_args<F: FnMut(String)>(
         ));
     }
     Ok(())
+}
+
+/// Local wall-clock time as `YYYY-MM-DDThh:mm:ss` (RFC 3339, the automatic output
+/// file names use `<number>-<ISO date>-<model>.jpg`).
+fn iso_date() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let (y, mo, d, h, mi, s) = civil_from_secs(secs);
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}")
+}
+
+/// Seconds since the epoch -> local (y, month, day, hour, minute, second). The standard
+/// civil-date algorithm (Howard Hinnant), UTC — the file names just need to sort and be
+/// human-readable.
+fn civil_from_secs(secs: u64) -> (u64, u64, u64, u64, u64, u64) {
+    let days = (secs / 86400) as i64;
+    let tod = secs % 86400;
+    let h = tod / 3600;
+    let mi = (tod % 3600) / 60;
+    let s = tod % 60;
+    // days since 1970-01-01 -> civil date (Hinnant; the era shift is +719468 days
+    // because his epoch is 0000-03-01)
+    let z = days as i64 + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    // Hinnant's own formulation uses a 4-year era (146097 days); here `era` is the
+    // 400-year era (146097 * 4 days), hence era * 400.
+    let y = (yoe as i64 + era * 400) as u64;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    // Hinnant's March-based year: mp 0 = March, so the civil January/February belong
+    // to the FOLLOWING year (y + (mo <= 2)).
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + u64::from(mo <= 2);
+    (y, mo, d, h, mi, s)
 }
 
 /// The CLI entry point.

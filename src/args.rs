@@ -12,7 +12,8 @@ pub struct Args {
     /// Negative prompt (used for CFG when both are set)
     #[arg(long, default_value = "")]
     pub negative_prompt: String,
-    /// Output image path (.png / .jpg)
+    /// Output image path (.png / .jpg). The sentinel "-" makes the pipeline generate an
+    /// automatic name (`<number>-<ISO date>-<model>.jpg`) in the configured output dir.
     #[arg(short = 'o', long, default_value = "out.png")]
     pub output: PathBuf,
     /// Width in pixels (multiple of 8)
@@ -64,6 +65,10 @@ pub struct Args {
     /// model directories; `<lora:name:weight>` entries in the prompt are applied too.
     #[arg(long = "lora")]
     pub loras: Vec<PathBuf>,
+    /// LoRA specs from the WebUI LORA picker, as `<name>@<strength>` (repeatable).
+    /// Names resolve against the typed lora directories; strength scales the merge.
+    #[arg(long = "lora-spec", hide = true)]
+    pub lora_specs: Vec<String>,
     /// Upscale the output with this model (path or bare name resolved against the
     /// model directories). Empty = no upscaling.
     #[arg(long, default_value = "")]
@@ -106,5 +111,50 @@ impl Args {
     }
     pub fn use_hip(&self) -> bool {
         self.backend_name() == "hip"
+    }
+}
+
+/// A model reference: an explicit path or a bare name resolved against the configured
+/// typed model directories (sd-next style: directory per model type).
+#[derive(Debug, Clone, Default)]
+pub struct ModelRef {
+    pub path: Option<PathBuf>,
+    pub name: String,
+}
+
+impl ModelRef {
+    /// Parse a request string: absolute paths and anything containing `/` (or `~`) are
+    /// paths; everything else is a bare name.
+    pub fn parse(s: &str) -> Self {
+        let s = s.trim();
+        let p = PathBuf::from(s);
+        if s.is_empty() {
+            return ModelRef::default();
+        }
+        if p.is_absolute() || s.starts_with('~') || s.contains('/') {
+            ModelRef { path: Some(crate::config::expand_tilde(&p)), name: String::new() }
+        } else {
+            ModelRef { path: None, name: s.to_string() }
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.path.is_none() && self.name.is_empty()
+    }
+    /// Resolve to a real path. `ty` is the canonical model type ("checkpoints",
+    /// "loras", "upscalers", ...); a bare name is looked up in the directories of
+    /// that type (and only those), so the wrong model type is never picked.
+    pub fn resolve(&self, cfg: &crate::config::Config, ty: &str) -> Option<PathBuf> {
+        if let Some(p) = &self.path {
+            return Some(p.clone());
+        }
+        if self.name.is_empty() {
+            return None;
+        }
+        if let Some(p) = cfg.find_model_of_type(ty, &self.name) {
+            return Some(p);
+        }
+        // bare name but nothing found: first candidate of that type for the error message
+        let dirs: Vec<PathBuf> = cfg.model_search_dirs();
+        dirs.first().map(|d| d.join(&self.name))
     }
 }

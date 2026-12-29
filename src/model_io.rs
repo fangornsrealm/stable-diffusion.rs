@@ -16,44 +16,46 @@ use std::path::Path;
 pub enum ModelFile {
     Gguf(GgufFile),
     Safetensors(SafetensorsFile),
+    Pth(crate::pth::PthFile),
 }
 
 impl ModelFile {
-    /// Open by extension: `.safetensors` -> the safetensors reader, anything else -> the GGUF reader.
+    /// Open by extension: `.safetensors` -> the safetensors reader, `.pth`/`.pt` ->
+    /// the torch pickle reader, anything else -> the GGUF reader.
     pub fn open(path: &Path) -> Result<Self> {
-        let is_st = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("safetensors"))
-            .unwrap_or(false);
-        if is_st {
-            Ok(ModelFile::Safetensors(SafetensorsFile::open(path)?))
-        } else {
-            Ok(ModelFile::Gguf(GgufFile::open(path)?))
+        let ext = path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
+        match ext.as_deref() {
+            Some("safetensors") => Ok(ModelFile::Safetensors(SafetensorsFile::open(path)?)),
+            Some("pth") | Some("pt") => Ok(ModelFile::Pth(crate::pth::PthFile::open(path)?)),
+            _ => Ok(ModelFile::Gguf(GgufFile::open(path)?)),
         }
     }
     pub fn get(&self, name: &str) -> Option<TensorRef<'_>> {
         match self {
             ModelFile::Gguf(g) => g.get(name),
             ModelFile::Safetensors(s) => s.get(name),
+            ModelFile::Pth(p) => p.get(name),
         }
     }
     pub fn require(&self, name: &str) -> Result<TensorRef<'_>> {
         match self {
             ModelFile::Gguf(g) => g.require(name),
             ModelFile::Safetensors(s) => s.require(name),
+            ModelFile::Pth(p) => p.require(name),
         }
     }
     pub fn has(&self, name: &str) -> bool {
         match self {
             ModelFile::Gguf(g) => g.has(name),
             ModelFile::Safetensors(s) => s.has(name),
+            ModelFile::Pth(p) => p.has(name),
         }
     }
     pub fn metadata_str(&self, key: &str) -> Option<&str> {
         match self {
             ModelFile::Gguf(g) => g.metadata_str(key),
             ModelFile::Safetensors(s) => s.metadata_str(key),
+            ModelFile::Pth(p) => p.metadata_str(key),
         }
     }
     /// Iterate the tensor names (the model code probes names; order is unspecified).
@@ -61,6 +63,7 @@ impl ModelFile {
         match self {
             ModelFile::Gguf(g) => Box::new(g.tensors.keys().map(|s| s.as_str())),
             ModelFile::Safetensors(s) => Box::new(s.tensor_names()),
+            ModelFile::Pth(p) => Box::new(p.tensor_names()),
         }
     }
 }
@@ -237,6 +240,28 @@ impl RunContext {
     pub fn uncond(&self) -> Option<&crate::tensor::Embeddings> { self.uncond.as_ref() }
     pub fn set_sdxl_y(&mut self, y: Vec<f32>) { self.sdxl_y = Some(y); }
     pub fn sdxl_y(&self) -> Option<&[f32]> { self.sdxl_y.as_deref() }
+}
+
+/// The highest leading `<number>` of the auto-named output files in a directory
+/// (`<number>-<ISO date>-<model>.jpg`), or 0 when there are none.
+pub fn highest_output_number(dir: &Path) -> u64 {
+    let mut max = 0u64;
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if let Some(num) = name.split('-').next().and_then(|p| p.parse::<u64>().ok()) {
+                if name.contains('-') && num > max {
+                    max = num;
+                }
+            }
+        }
+    }
+    max
+}
+
+/// The number for the next auto-named output file: highest existing number + 1 (1-based).
+pub fn next_output_number(dir: &Path) -> u64 {
+    highest_output_number(dir) + 1
 }
 
 /// Save an RGB image (png by extension).

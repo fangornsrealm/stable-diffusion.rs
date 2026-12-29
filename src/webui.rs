@@ -35,9 +35,17 @@ pub const ASSETS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/webui");
 /// Server-wide state shared with all handlers.
 #[derive(Clone)]
 struct AppState {
-    outputs: PathBuf,
     cfg: Arc<Mutex<Config>>,
     inner: Arc<Mutex<Inner>>,
+}
+
+impl AppState {
+    /// The configured output directory (created on demand).
+    fn outputs(&self) -> PathBuf {
+        let dir = config::expand_tilde(&self.cfg.lock().unwrap().output_dir);
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
 }
 
 /// Queue/job bookkeeping. Guarded by `Inner`'s mutex.
@@ -124,9 +132,23 @@ fn parse_txt2img(app: &AppState, body: &str, content_type: Option<&str>) -> Resu
         })
     };
 
+    // Model resolution is typed (sd-next style): the picker sends the model type
+    // alongside the name, so a bare name is only looked up in dirs of that type.
+    let model_ty = fget("model_type").unwrap_or_else(|| "checkpoints".into());
+    let upscale = fget("upscale").unwrap_or_default();
+    let lora_entries = fget("loras").unwrap_or_default();
+    let lora_strength = fget("lora_strength")
+        .map(|s| s.trim().parse::<f32>().map_err(|_| "lora_strength must be a number".to_string()))
+        .transpose()?
+        .unwrap_or(1.0);
+    if !(lora_strength.is_finite() && lora_strength >= 0.0) {
+        return Err("lora_strength must be a non-negative number".into());
+    }
+    let output_dir_override = fget("output_dir");
+
     if let Some(m) = fget("model") {
         if !m.is_empty() && m != "random" {
-            model = Some(resolve_model(&cfg, &m));
+            model = Some(resolve_typed_model(&cfg, &model_ty, &m));
         }
     }
     if let Some(s) = fget("prompt") { prompt = s; }
@@ -166,6 +188,13 @@ fn parse_txt2img(app: &AppState, body: &str, content_type: Option<&str>) -> Resu
     if !model.exists() {
         return Err(format!("model not found: {}", model.display()));
     }
+    if let Some(d) = &output_dir_override {
+        if !d.trim().is_empty() {
+            let dir = config::expand_tilde(Path::new(d.trim()));
+            let _ = std::fs::create_dir_all(&dir);
+            app.cfg.lock().unwrap().output_dir = dir;
+        }
+    }
 
     let seed_final: u64 = if seed < 0 {
         let mut rng = rand::rngs::StdRng::from_entropy();
@@ -174,8 +203,9 @@ fn parse_txt2img(app: &AppState, body: &str, content_type: Option<&str>) -> Resu
         seed as u64
     };
 
-    let outputs = batch_output_names(&model, seed_final, batch);
-    let out = if batch > 1 { PathBuf::from("-") } else { app.outputs.join(outputs[0].as_str()) };
+    // Output naming: the pipeline auto-names `<number>-<ISO date>-<model>.jpg` when it
+    // receives the "-" sentinel; the WebUI resolves the real name from the queue/gallery.
+    let out = PathBuf::from("-");
     let args = Args {
         model,
         prompt,
@@ -196,29 +226,28 @@ fn parse_txt2img(app: &AppState, body: &str, content_type: Option<&str>) -> Resu
         save_latents: None,
         verbose: false,
         loras: Vec::new(),
-        upscale: String::new(),
+        lora_specs: parse_lora_list(&lora_entries, lora_strength),
+        upscale,
         upscale_scale: 4,
     };
     Ok(Job {
         args,
-        outputs,
+        outputs: Vec::new(),
         submitted: Instant::now(),
     })
 }
 
-/// Resolve a model request: bare names are looked up in every configured model dir.
-fn resolve_model(cfg: &Config, name: &str) -> PathBuf {
+/// Resolve a model request of a specific type (sd-next style): a bare name is looked
+/// up in the configured directories of that model type only.
+fn resolve_typed_model(cfg: &Config, ty: &str, name: &str) -> PathBuf {
+    if let Some(p) = cfg.find_model_of_type(ty, name) {
+        return p;
+    }
+    // not found: fall back to the untyped lookup for a good error message
     let p = Path::new(name);
     if p.is_absolute() || name.contains('/') {
         return config::expand_tilde(p);
     }
-    for dir in cfg.model_search_dirs() {
-        let cand = dir.join(p);
-        if cand.exists() {
-            return cand;
-        }
-    }
-    // not found anywhere: return the first candidate for a good error message
     cfg.model_search_dirs()
         .first()
         .map(|d| d.join(p))
@@ -248,20 +277,42 @@ fn random_model(cfg: &Config) -> PathBuf {
     files.swap_remove(rng.gen_range(0..files.len()))
 }
 
-/// Output file names for a job: single -> `<seed>.png`; batch -> `<model>-<seed>-<i>.png`.
-/// The extension is always an image format (the model file's own extension is irrelevant).
-fn batch_output_names(model: &Path, seed: u64, batch: u32) -> Vec<String> {
-    let stem = model
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "out".into());
-    if batch <= 1 {
-        vec![format!("{seed}.png")]
-    } else {
-        (0..batch)
-            .map(|i| format!("{stem}-{seed}-{i}.png"))
-            .collect()
+/// Parse the LORA picker payload into `<name>@<strength>` specs (the wire format the
+/// pipeline understands): a JSON array of `{name, strength}` (or plain names), or a
+/// comma-separated list of names. `default_strength` applies to entries without one.
+fn parse_lora_list(entries: &str, default_strength: f32) -> Vec<String> {
+    let mut out = Vec::new();
+    let s = entries.trim();
+    if s.is_empty() {
+        return out;
     }
+    let items: Vec<(String, Option<f32>)> = if s.starts_with('[') {
+        serde_json::from_str::<Vec<serde_json::Value>>(s)
+            .map(|v| {
+                v.into_iter()
+                    .filter_map(|e| match e {
+                        serde_json::Value::String(name) => Some((name, None)),
+                        serde_json::Value::Object(_) => {
+                            let name = e.get("name").and_then(|n| n.as_str()).map(str::to_string)?;
+                            let strength = e.get("strength").and_then(|x| x.as_f64()).map(|x| x as f32);
+                            Some((name, strength))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_else(|_| vec![(s.to_string(), None)])
+    } else {
+        s.split(',').filter_map(|n| {
+            let n = n.trim();
+            (!n.is_empty()).then(|| (n.to_string(), None))
+        }).collect()
+    };
+    for (name, strength) in items {
+        let w = strength.unwrap_or(default_strength);
+        out.push(format!("{name}@{w}"));
+    }
+    out
 }
 
 fn urldecode(s: &str) -> String {
@@ -337,16 +388,14 @@ pub fn serve(cli_args: &[String]) -> Result<()> {
     }
     cfg.save()?;
 
-    let outputs = std::fs::canonicalize({
-        std::fs::create_dir_all("outputs/webui")?;
-        PathBuf::from("outputs/webui")
-    })?;
-
     let state = AppState {
-        outputs,
         cfg: Arc::new(Mutex::new(cfg)),
         inner: Arc::new(Mutex::new(Inner::default())),
     };
+    {
+        let dir = state.outputs();
+        println!("sdrsc-web: output dir {}", dir.display());
+    }
     let worker_state = state.clone();
     std::thread::spawn(move || generation_worker(worker_state));
 
@@ -426,9 +475,11 @@ async fn api_config(State(app): State<AppState>) -> Json<serde_json::Value> {
 fn config_json(cfg: &Config) -> serde_json::Value {
     serde_json::json!({
         "server": { "host": cfg.server.host, "port": cfg.server.port, "proxy": cfg.server.proxy },
+        "output_dir": cfg.output_dir.to_string_lossy(),
         "model_dirs": cfg.model_dirs.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
         "models_dir": cfg.models_dir.to_string_lossy(),
         "model_search_dirs": cfg.model_search_dirs().iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>(),
+        "model_types": config::MODEL_TYPES.iter().map(|(t, _)| *t).collect::<Vec<_>>(),
         "defaults": {
             "steps": cfg.defaults.steps,
             "cfg_scale": cfg.defaults.cfg_scale,
@@ -438,6 +489,7 @@ fn config_json(cfg: &Config) -> serde_json::Value {
             "backend": cfg.defaults.backend,
             "seed": cfg.defaults.seed,
             "batch": cfg.defaults.batch,
+            "output_ext": cfg.defaults.output_ext,
         },
         "config_path": config::config_path().to_string_lossy(),
     })
@@ -492,6 +544,11 @@ async fn api_config_put(
         if let Some(md) = v.get("models_dir").and_then(|v| v.as_str()) {
             cfg.models_dir = config::expand_tilde(Path::new(md));
         }
+        if let Some(od) = v.get("output_dir").and_then(|v| v.as_str()) {
+            if !od.trim().is_empty() {
+                cfg.output_dir = config::expand_tilde(Path::new(od.trim()));
+            }
+        }
         let save = cfg.save();
         let snapshot = config_json(&cfg);
         drop(cfg);
@@ -506,21 +563,34 @@ async fn api_config_put(
     }
 }
 
-/// Models from every configured search dir, grouped by directory (type).
+/// Models from every configured search dir, grouped by canonical model type
+/// (sd-next style: the directory name maps onto the type, nested subdirectories are
+/// scanned too).
 async fn api_models(State(app): State<AppState>) -> Json<serde_json::Value> {
     let cfg = app.cfg.lock().unwrap().clone();
-    let mut groups: Vec<serde_json::Value> = Vec::new();
+    // canonical type -> merged file names (deduped)
+    let mut by_type: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+    let mut dirs_of_type: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
     for dir in cfg.model_search_dirs() {
+        let dir_name = dir.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let ty = config::model_type_for_dir(&dir_name).unwrap_or("other").to_string();
         let mut files: Vec<String> = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            for e in rd.flatten() {
-                if e.path().is_file() {
-                    if let Some(name) = e.file_name().to_str() {
+        let mut stack = vec![dir.clone()];
+        while let Some(d) = stack.pop() {
+            if let Ok(rd) = std::fs::read_dir(&d) {
+                for e in rd.flatten() {
+                    let p = e.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if let Some(name) = p.file_name().as_ref().and_then(|s| s.to_str()) {
                         let l = name.to_lowercase();
                         if l.ends_with(".gguf")
                             || l.ends_with(".ckpt")
                             || l.ends_with(".safetensors")
                             || l.ends_with(".pt")
+                            || l.ends_with(".pth")
+                            || l.ends_with(".bin")
+                            || l.ends_with(".onnx")
                         {
                             files.push(name.to_string());
                         }
@@ -529,16 +599,22 @@ async fn api_models(State(app): State<AppState>) -> Json<serde_json::Value> {
             }
         }
         files.sort();
-        let type_name = dir
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        groups.push(serde_json::json!({
-            "dir": dir.to_string_lossy(),
-            "type": type_name,
-            "models": files,
-        }));
+        files.dedup();
+        by_type.entry(ty.clone()).or_default().extend(files);
+        dirs_of_type.entry(ty).or_default().push(dir.to_string_lossy().into_owned());
     }
+    let groups: Vec<serde_json::Value> = by_type
+        .into_iter()
+        .map(|(ty, mut files)| {
+            files.sort();
+            files.dedup();
+            serde_json::json!({
+                "type": ty,
+                "dir": dirs_of_type.get(&ty).map(|d| d.join(", ")).unwrap_or_default(),
+                "models": files,
+            })
+        })
+        .collect();
     Json(serde_json::json!({ "groups": groups }))
 }
 
@@ -628,17 +704,17 @@ async fn txt2img(
                 .into_response();
         }
     };
-    let fname = job.primary_output();
     {
         let mut inner = app.inner.lock().unwrap();
         inner.queued_steps += job.args.steps as u64 * job.args.batch as u64;
         for f in &job.outputs {
             inner.pending_files.insert(f.clone());
         }
+        let desc = job.primary_output();
         inner.queue.push_back(job);
-        push_log(&mut inner, format!("sdrsc-web: queued {fname}"));
+        push_log(&mut inner, format!("sdrsc-web: queued ({desc})"));
     }
-    (StatusCode::OK, Json(serde_json::json!({ "file": fname }))).into_response()
+    (StatusCode::OK, Json(serde_json::json!({ "queued": true }))).into_response()
 }
 
 async fn api_queue_pause(State(app): State<AppState>) -> impl IntoResponse {
@@ -663,9 +739,9 @@ async fn serve_output(
     if file.contains("..") || file.contains('/') || file.starts_with('.') {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let path = app.outputs.join(std::path::Path::new(&file));
+    let path = app.outputs().join(std::path::Path::new(&file));
     match std::fs::canonicalize(&path) {
-        Ok(p) if p.starts_with(&app.outputs) => match std::fs::read(&path) {
+        Ok(p) if p.starts_with(app.outputs()) => match std::fs::read(&path) {
             Ok(bytes) => {
                 let mime = if file.ends_with(".png") { "image/png" } else { "image/jpeg" };
                 (
@@ -756,7 +832,7 @@ fn generation_worker(app: AppState) {
                     inner.log.push_back(format!("sdrsc-web: FAILED: {e:#}"));
                     // remove partially-written images so the gallery stays consistent
                     for f in &job.outputs {
-                        let _ = std::fs::remove_file(app.outputs.join(f));
+                        let _ = std::fs::remove_file(app.outputs().join(f));
                     }
                 }
             }
