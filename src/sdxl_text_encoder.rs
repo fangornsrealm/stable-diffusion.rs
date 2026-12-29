@@ -167,8 +167,11 @@ impl SdxlTextEncoder {
         ensure!(nlayers > 0, "SDXL embedder 0 has no encoder layers");
         let token_t = file.require(&format!("{p0}.embeddings.token_embedding.weight"))?;
         let clip_token_emb = to_f32(&token_t)?;
+        // safetensors dims are (rows, cols) torch layout: (vocab, dim) — the dim is
+        // dims[1]. dims[0] is the VOCAB size (>= 49408), so a dims[0]-based "dim"
+        // made every 3*dim*dim weight buffer astronomically large (OOM).
         let clip_dim = match token_t.info.dims.len() {
-            2 => token_t.info.dims[0] as usize,
+            2 => token_t.info.dims[1] as usize,
             _ => (clip_token_emb.len() / 49408).max(1),
         };
         // safetensors position_embedding is (77, dim) torch layout: flat = pos*dim + d.
@@ -233,7 +236,7 @@ impl SdxlTextEncoder {
         let oc_token_t = file.require(&format!("{p1}.token_embedding.weight"))?;
         let oc_token_emb = to_f32(&oc_token_t)?;
         let oc_dim = match oc_token_t.info.dims.len() {
-            2 => oc_token_t.info.dims[0] as usize,
+            2 => oc_token_t.info.dims[1] as usize,
             _ => (oc_token_emb.len() / 49408).max(1),
         };
         // positional_embedding is (77, dim) torch layout.

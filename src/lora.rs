@@ -299,6 +299,8 @@ pub struct KohyaIndex {
     map: HashMap<String, Vec<String>>,
     /// (shape) -> base names with that shape, for the fallback matcher
     by_shape: HashMap<(usize, usize), Vec<String>>,
+    /// base name -> its 2-D (out, in) shape, for the shape validation in `resolve`
+    shapes: HashMap<String, (usize, usize)>,
 }
 
 /// Known base-path prefixes that kohya strips from its keys, per network tag.
@@ -315,6 +317,7 @@ impl KohyaIndex {
     pub fn build(file: &ModelFile) -> Self {
         let mut map: HashMap<String, Vec<String>> = HashMap::new();
         let mut by_shape: HashMap<(usize, usize), Vec<String>> = HashMap::new();
+        let mut shapes: HashMap<String, (usize, usize)> = HashMap::new();
         for name in file.tensor_names() {
             // strip the .weight/.bias suffix
             let base = name
@@ -337,10 +340,11 @@ impl KohyaIndex {
                 if dims.len() == 2 {
                     let shape = (dims[0] as usize, dims[1] as usize);
                     by_shape.entry(shape).or_default().push(base.to_string());
+                    shapes.insert(base.to_string(), shape);
                 }
             }
         }
-        KohyaIndex { map, by_shape }
+        KohyaIndex { map, by_shape, shapes }
     }
 
     /// Resolve a kohya LoRA key to the base tensor names it targets (without the
@@ -377,9 +381,23 @@ impl KohyaIndex {
             None => rest.to_string(),
         };
         // exact lookup, then suffix matches (the kohya body may be a suffix of the
-        // base underscore form when the prefix wasn't stripped)
+        // base underscore form when the prefix wasn't stripped). Every candidate set
+        // is filtered to the base weights whose shape is consistent with the pair
+        // (up = (out, rank), down = (rank, in) -> base weight (out, in)): a name
+        // match against an incompatible layer is a naming collision (e.g. two LoRAs
+        // from different nets sharing a key), not a target — and merging it would
+        // either corrupt weights or force a bogus shape resolution downstream.
+        let ok = |cands: Vec<String>| -> Vec<String> {
+            if up_shape.0 == 0 {
+                return cands; // shapes unknown (map_lora_key): keep as-is
+            }
+            cands.into_iter().filter(|c| self.weight_shape_is(c, up_shape, down_shape)).collect()
+        };
         if let Some(v) = self.map.get(&body) {
-            return Some(v.clone());
+            let hits = ok(v.clone());
+            if !hits.is_empty() {
+                return Some(hits);
+            }
         }
         let mut hits: Vec<String> = Vec::new();
         for (form, names) in &self.map {
@@ -389,6 +407,7 @@ impl KohyaIndex {
         }
         hits.sort();
         hits.dedup();
+        let hits = ok(hits);
         if !hits.is_empty() {
             return Some(hits);
         }
@@ -397,12 +416,28 @@ impl KohyaIndex {
         // `transformer.resblocks.N.mlp.c_fc` base). Match by the layer index and the
         // tensor role, verifying shapes.
         if let Some(hits) = self.resolve_by_layer_index(&body) {
-            return Some(hits);
+            let hits = ok(hits);
+            if !hits.is_empty() {
+                return Some(hits);
+            }
         }
         // Last resort: match by the LoRA tensor's shape. A kohya `lora_up` is
         // (out, rank) and `lora_down` is (rank, in); the base weight it targets is
         // (out, in). Find base weights whose (out, in) is consistent with the pair.
         self.resolve_by_shape(up_shape, down_shape)
+    }
+
+    /// Whether the base weight `base` (a dotted name without the `.weight` suffix)
+    /// has a shape the pair (up, down) fits: up = (out, rank), down = (rank, in)
+    /// implies the base weight is (out, in).
+    fn weight_shape_is(&self, base: &str, up_shape: (usize, usize), down_shape: (usize, usize)) -> bool {
+        if up_shape.0 == 0 {
+            return true; // shapes unknown: accept
+        }
+        match self.shapes.get(base) {
+            Some(&(out, inn)) => out == up_shape.0 && inn == down_shape.1,
+            None => false,
+        }
     }
 
     /// Resolve a kohya key by matching its low-rank pair's shape against the base
