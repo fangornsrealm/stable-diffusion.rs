@@ -56,6 +56,19 @@ struct Inner {
     ts_pool: Option<vk::QueryPool>,
     primed: std::sync::atomic::AtomicBool,
     wedged: std::sync::atomic::AtomicBool,
+    /// Persistent HOST_VISIBLE staging pool for op inputs/outputs (grow-only): the buffer bound
+    /// to it, its memory, the mapped host pointer, the pool's size and its device address.
+    stage: std::sync::Mutex<Option<(vk::Buffer, vk::DeviceMemory, *mut u8, usize)>>,
+    stage_base: std::sync::atomic::AtomicU64,
+    /// The staging pool's device address (for carving input regions).
+    stage_addr: std::sync::atomic::AtomicU64,
+    /// The staging pool's current size in bytes.
+    stage_sz: std::sync::atomic::AtomicU64,
+    /// Uploaded weight buffers keyed by the Weight's id (device-resident when possible).
+    weights: std::sync::Mutex<HashMap<usize, (vk::Buffer, vk::DeviceMemory)>>,
+    /// Device-local (VRAM) segments the weight buffers are bump-allocated into:
+    /// Vec of (memory, capacity) plus the current segment's fill offset.
+    weight_mem: std::sync::Mutex<(Vec<(vk::DeviceMemory, usize)>, usize)>,
 }
 
 unsafe impl Send for Inner {}
@@ -244,6 +257,12 @@ impl Vk {
             ts_pool: None,
             primed: std::sync::atomic::AtomicBool::new(false),
             wedged: std::sync::atomic::AtomicBool::new(false),
+            stage: std::sync::Mutex::new(None),
+            stage_base: std::sync::atomic::AtomicU64::new(0),
+            stage_addr: std::sync::atomic::AtomicU64::new(0),
+            stage_sz: std::sync::atomic::AtomicU64::new(0),
+            weights: std::sync::Mutex::new(HashMap::new()),
+            weight_mem: std::sync::Mutex::new((Vec::new(), 0)),
         };
         let ts_pool = if std::env::var_os("SDRSC_VK_DEBUG").is_some() {
             unsafe { inner.dev.create_query_pool(&vk::QueryPoolCreateInfo { query_type: vk::QueryType::TIMESTAMP, query_count: 64, ..Default::default() }, None) }.ok()
@@ -310,32 +329,246 @@ impl Vk {
         }
     }
 
-    /// Host -> device copy into a buffer from `alloc` (through the op command buffer, then idle).
-    pub fn upload(&self, b: vk::Buffer, data: &[f32]) -> Result<()> {
+    /// A DEVICE_LOCAL buffer (VRAM on a dGPU) of `elems` f32s, for data that outlives one op
+    /// (weights). Falls back to `alloc` (host-visible) when the device has no device-local type.
+    /// A DEVICE_LOCAL (VRAM on a dGPU) buffer of `elems` f32s for data that outlives one op
+    /// (weights). All weight buffers are bound into ONE shared device-local heap when the device
+    /// has a device-local memory type; otherwise this falls back to the host-visible path.
+    /// A DEVICE_LOCAL (VRAM on a dGPU) buffer of `elems` f32s for data that outlives one op
+    /// (weights). All weight buffers are bump-allocated into a growing list of device-local
+    /// segments; each buffer gets its own offset (they must NOT overlap). Falls back to the
+    /// host-visible path when the device has no device-local memory type.
+    pub fn alloc_dev(&self, elems: usize) -> Result<(vk::Buffer, vk::DeviceMemory)> {
+        ensure!(elems > 0, "empty allocation");
         unsafe {
-            let (stage, mem) = self.host_buffer(data.len())?;
-            let ptr = self.0.dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())? as *mut f32;
-            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
-            self.0.dev.unmap_memory(mem);
-            self.submit_copy(stage, b, data.len())?;
-            self.0.dev.destroy_buffer(stage, None);
-            self.0.dev.free_memory(mem, None);
-            Ok(())
+            let mut flags2 = vk::BufferUsageFlags2CreateInfoKHR::default()
+                .usage(vk::BufferUsageFlags2KHR::SHADER_DEVICE_ADDRESS);
+            let b = self.0.dev.create_buffer(
+                &vk::BufferCreateInfo {
+                    size: (elems * 4) as vk::DeviceSize,
+                    usage: vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::TRANSFER_SRC
+                        | vk::BufferUsageFlags::TRANSFER_DST,
+                    sharing_mode: vk::SharingMode::EXCLUSIVE,
+                    ..Default::default()
+                }
+                .push_next(&mut flags2),
+                None,
+            )?;
+            let reqs = self.0.dev.get_buffer_memory_requirements(b);
+            let mp = self.0.instance.get_physical_device_memory_properties(self.0.pd);
+            let idx = (0..mp.memory_type_count as usize).find(|i| {
+                reqs.memory_type_bits & (1 << i) != 0
+                    && mp.memory_types[*i].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                    && !mp.memory_types[*i].property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+            });
+            match idx {
+                Some(i) => {
+                    let off = {
+                        let mut wm = self.0.weight_mem.lock().unwrap();
+                        let (segs, cur) = &mut *wm;
+                        // find a segment with room, else open a new one
+                        let room = segs.iter().rev().position(|(_, cap)| *cap >= *cur + reqs.size as usize);
+                        match room {
+                            Some(_) => {
+                                // bump within the LAST segment when it has room, else new segment
+                                let (last_cap) = segs.last().map(|(_, c)| *c).unwrap_or(0);
+                                if last_cap >= *cur + reqs.size as usize {
+                                    let off = *cur;
+                                    *cur += reqs.size as usize;
+                                    off
+                                } else {
+                                    let m = self.0.dev.allocate_memory(
+                                        &vk::MemoryAllocateInfo {
+                                            allocation_size: reqs.size,
+                                            memory_type_index: i as u32,
+                                            ..Default::default()
+                                        },
+                                        None,
+                                    )?;
+                                    segs.push((m, reqs.size as usize));
+                                    *cur = reqs.size as usize;
+                                    0
+                                }
+                            }
+                            None => {
+                                let m = self.0.dev.allocate_memory(
+                                    &vk::MemoryAllocateInfo {
+                                        allocation_size: reqs.size,
+                                        memory_type_index: i as u32,
+                                        ..Default::default()
+                                    },
+                                    None,
+                                )?;
+                                segs.push((m, reqs.size as usize));
+                                *cur = reqs.size as usize;
+                                0
+                            }
+                        }
+                    };
+                    let seg = self.0.weight_mem.lock().unwrap().0.last().map(|(m, _)| *m).context("no weight segment")?;
+                    self.0.dev.bind_buffer_memory(b, seg, off as vk::DeviceSize)?;
+                    Ok((b, seg))
+                }
+                None => {
+                    // no device-local type: fall back to the host-visible path
+                    self.free(b, vk::DeviceMemory::null());
+                    self.alloc(elems)
+                }
+            }
         }
     }
 
-    /// Device -> host copy out of a buffer from `alloc`.
-    pub fn download(&self, b: vk::Buffer, out: &mut [f32]) -> Result<()> {
-        unsafe {
-            let (stage, mem) = self.host_buffer(out.len())?;
-            self.submit_copy(b, stage, out.len())?;
-            let ptr = self.0.dev.map_memory(mem, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())? as *const f32;
-            std::ptr::copy_nonoverlapping(ptr, out.as_mut_ptr(), out.len());
-            self.0.dev.unmap_memory(mem);
-            self.0.dev.destroy_buffer(stage, None);
-            self.0.dev.free_memory(mem, None);
-            Ok(())
+    /// Carve `elems` f32s out of the persistent HOST_VISIBLE staging pool and copy `data` into
+    /// it (one memcpy). Returns the region's DEVICE address (the pool buffer's device address +
+    /// offset) — what the kernels see. The pool grows (never shrinks) and is reused across ops.
+    pub fn stage_in(&self, data: &[f32]) -> Result<u64> {
+        let bytes = (((data.len() * 4).max(4) as u64).next_power_of_two()).max(1 << 20);
+        let mut g = self.0.stage.lock().unwrap();
+        let cur = g.as_ref().map(|(_, _, _, sz)| *sz as u64).unwrap_or(0);
+        // Grow whenever the CURRENT request does not fit the live pool, even if the pool was
+        // already grown once (the bump offset keeps growing across ops).
+        if bytes > cur || self.0.stage_base.load(std::sync::atomic::Ordering::Relaxed) + bytes > cur {
+            unsafe {
+                if let Some((b, m, _, _)) = g.take() {
+                    self.0.dev.free_memory(m, None);
+                    self.0.dev.destroy_buffer(b, None);
+                }
+                // grow the pool to at least `bytes`
+                let (b, m) = self.host_buffer_bytes(bytes as usize)?;
+                let ptr = self.0.dev.map_memory(m, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())? as *mut u8;
+                let sz = self.0.dev.get_buffer_memory_requirements(b).size as usize;
+                let addr = self.addr(b);
+                self.0.stage_addr.store(addr, std::sync::atomic::Ordering::Relaxed);
+                self.0.stage_sz.store(sz as u64, std::sync::atomic::Ordering::Relaxed);
+                *g = Some((b, m, ptr, sz));
+                self.0.stage_base.store(0, std::sync::atomic::Ordering::Relaxed);
+            }
         }
+        let off = self.0.stage_base.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        let sz = self.0.stage_sz.load(std::sync::atomic::Ordering::Relaxed);
+        ensure!(off + bytes <= sz, "staging pool exhausted (off={off} bytes={bytes} sz={sz})");
+        let (b, _, ptr, _) = *g.as_ref().context("no staging pool")?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.add(off as usize) as *mut f32, data.len());
+        }
+        Ok(self.0.stage_addr.load(std::sync::atomic::Ordering::Relaxed) + off)
+    }
+
+    /// A dedicated output buffer for one op's result: STORAGE + TRANSFER_DST, host-visible type
+    /// (so the read-back copy lands in mapped memory and the result is a plain memcpy away).
+    pub fn out_buffer(&self, elems: usize) -> Result<(vk::Buffer, vk::DeviceMemory)> {
+        ensure!(elems > 0, "empty allocation");
+        unsafe {
+            let mut flags2 = vk::BufferUsageFlags2CreateInfoKHR::default()
+                .usage(vk::BufferUsageFlags2KHR::SHADER_DEVICE_ADDRESS);
+            let b = self.0.dev.create_buffer(
+                &vk::BufferCreateInfo {
+                    size: (elems * 4) as vk::DeviceSize,
+                    usage: vk::BufferUsageFlags::STORAGE_BUFFER
+                        | vk::BufferUsageFlags::TRANSFER_SRC
+                        | vk::BufferUsageFlags::TRANSFER_DST,
+                    sharing_mode: vk::SharingMode::EXCLUSIVE,
+                    ..Default::default()
+                }
+                .push_next(&mut flags2),
+                None,
+            )?;
+            let reqs = self.0.dev.get_buffer_memory_requirements(b);
+            let m = self.0.dev.allocate_memory(
+                &vk::MemoryAllocateInfo {
+                    allocation_size: reqs.size,
+                    memory_type_index: host_visible_type(&self.0.instance, self.0.pd, reqs)?,
+                    ..Default::default()
+                },
+                None,
+            )?;
+            self.0.dev.bind_buffer_memory(b, m, 0)?;
+            Ok((b, m))
+        }
+    }
+
+    /// Get (or create + upload) the device-resident buffer holding a weight's data, keyed by
+    /// the weight's id. Weights are uploaded once and stay on the device for the rest of the run.
+    pub fn weight_buf(&self, id: usize, data: &[f32]) -> Result<(vk::Buffer, vk::DeviceMemory)> {
+        {
+            let c = self.0.weights.lock().unwrap();
+            if let Some(pair) = c.get(&id) {
+                return Ok(*pair);
+            }
+        }
+        let pair = self.alloc_dev(data.len())?;
+        if std::env::var_os("SDRSC_VK_DEBUG").is_some() {
+            let a = self.addr(pair.0);
+            eprintln!("vk: weight_buf id={id} len={} bytes={} addr={a:#x}", data.len(), data.len() * 4);
+        }
+        self.upload(pair.0, data)?;
+        let mut c = self.0.weights.lock().unwrap();
+        // another thread may have inserted first: keep ours, drop the duplicate
+        if let Some(existing) = c.get(&id) {
+            unsafe {
+                self.0.dev.destroy_buffer(existing.0, None);
+            }
+            return Ok(*existing);
+        }
+        c.insert(id, pair);
+        Ok(pair)
+    }
+
+    /// Drop every cached weight buffer (on wedge: the device is gone, just forget the handles).
+    pub fn clear_weights(&self) {
+        let mut c = self.0.weights.lock().unwrap();
+        for (_, (b, _)) in c.drain() {
+            unsafe {
+                let _ = self.0.dev.destroy_buffer(b, None);
+            }
+        }
+        drop(c);
+        let mut wm = self.0.weight_mem.lock().unwrap();
+        for (m, _) in wm.0.drain(..) {
+            unsafe { let _ = self.0.dev.free_memory(m, None); }
+        }
+        wm.1 = 0;
+    }
+
+    /// Host -> device copy into a buffer from `alloc` (through the persistent staging pool).
+    pub fn upload(&self, b: vk::Buffer, data: &[f32]) -> Result<()> {
+        let addr = self.stage_in(data)?;
+        let (stage_b, _, _, _) = self.0.stage.lock().unwrap().clone().context("no staging pool")?;
+        let _ = addr;
+        self.submit_copy(stage_b, b, data.len())
+    }
+
+    /// Device -> host copy out of a buffer from `alloc` (through the persistent staging pool).
+    pub fn download(&self, b: vk::Buffer, out: &mut [f32]) -> Result<()> {
+        let bytes = out.len() * 4;
+        // make sure the pool can hold the result, then copy it back and read it out
+        {
+            let mut g = self.0.stage.lock().unwrap();
+            let cur = self.0.stage_sz.load(std::sync::atomic::Ordering::Relaxed);
+            if bytes as u64 > cur {
+                unsafe {
+                    if let Some((sb, sm, _, _)) = g.take() {
+                        self.0.dev.free_memory(sm, None);
+                        self.0.dev.destroy_buffer(sb, None);
+                    }
+                    let (sb, sm) = self.host_buffer_bytes(bytes)?;
+                    let ptr = self.0.dev.map_memory(sm, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())? as *mut u8;
+                    let sz = self.0.dev.get_buffer_memory_requirements(sb).size as usize;
+                    self.0.stage_addr.store(self.addr(sb), std::sync::atomic::Ordering::Relaxed);
+                    self.0.stage_sz.store(sz as u64, std::sync::atomic::Ordering::Relaxed);
+                    *g = Some((sb, sm, ptr, sz));
+                    self.0.stage_base.store(0, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+        let (stage_b, _, _, _) = self.0.stage.lock().unwrap().clone().context("no staging pool")?;
+        self.submit_copy(b, stage_b, out.len())?;
+        let ptr = self.0.stage.lock().unwrap().as_ref().map(|(_, _, p, _)| *p).context("no staging pool")?;
+        unsafe {
+            std::ptr::copy_nonoverlapping(ptr as *const f32, out.as_mut_ptr(), out.len());
+        }
+        Ok(())
     }
 
     pub fn host_buffer_pub(&self, elems: usize) -> Result<(vk::Buffer, vk::DeviceMemory)> { self.host_buffer(elems) }
@@ -362,7 +595,7 @@ impl Vk {
         }
     }
 
-    pub fn memory_type_of_pub(&self, m: vk::DeviceMemory) -> String {
+    pub fn memory_type_of_pub(&self, _m: vk::DeviceMemory) -> String {
         unsafe {
             // Map the memory to find its type? Not directly available; use the buffer's requirements.
             "?".into()
@@ -408,8 +641,12 @@ impl Vk {
 
     /// A host-visible buffer of `elems` f32s (staging), as (buffer, memory).
     fn host_buffer(&self, elems: usize) -> Result<(vk::Buffer, vk::DeviceMemory)> {
+        self.host_buffer_bytes(elems * 4)
+    }
+
+    fn host_buffer_bytes(&self, bytes: usize) -> Result<(vk::Buffer, vk::DeviceMemory)> {
         unsafe {
-            let bytes = (elems * 4).max(4);
+            let bytes = bytes.max(4);
             let b = self.0.dev.create_buffer(
                 &vk::BufferCreateInfo {
                     size: bytes as vk::DeviceSize,
@@ -433,7 +670,7 @@ impl Vk {
                 let raw = unsafe { ash::vk::Handle::as_raw(b) };
                 let via_transmute = unsafe { std::mem::transmute_copy::<ash::vk::Buffer, u64>(&b) };
                 let dbg_fmt = format!("{b:?}");
-                eprintln!("sdrsc: vk debug: alloc({elems}) raw={raw:#x} transmute={via_transmute:#x} addr={a:#x} debug={dbg_fmt}");
+                eprintln!("sdrsc: vk debug: host_buffer_bytes({bytes}) raw={raw:#x} transmute={via_transmute:#x} addr={a:#x} debug={dbg_fmt}");
             }
             Ok((b, m))
         }
@@ -613,6 +850,48 @@ impl Vk {
             }
             d.reset_fences(&[self.0.fence])?;
             let _ = cb;
+            Ok(())
+        }
+    }
+
+    /// Record and submit MANY dispatches in one go: one command buffer, one submission, one fence
+    /// wait. The operand buffers of every dispatch must stay alive until this returns.
+    pub fn run_dispatches(&self, jobs: &[(&'static str, &[u64], &[u64], [u32; 3])]) -> Result<()> {
+        ensure!(!jobs.is_empty(), "no dispatches");
+        ensure!(!self.is_wedged(), "device wedged");
+        unsafe {
+            let d = &self.0.dev;
+            let cb = self.0.cb;
+            d.reset_command_buffer(cb, vk::CommandBufferResetFlags::RELEASE_RESOURCES)?;
+            d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default())?;
+            for (kernel, addrs, scalars, groups) in jobs {
+                ensure!(addrs.len() <= ADDR_WORDS, "{kernel}: {} address args > {ADDR_WORDS}", addrs.len());
+                ensure!(scalars.len() <= 16, "{kernel}: {} scalar args > 16", scalars.len());
+                let (pipe, layout, ds) = self.pipeline(kernel)?;
+                std::ptr::copy_nonoverlapping(addrs.as_ptr(), self.0.addr_ptr, addrs.len());
+                std::ptr::write_bytes(self.0.addr_ptr.add(addrs.len()), 0, ADDR_WORDS - addrs.len());
+                let mut pc = vec![0u8; 128];
+                for (i, w) in scalars.iter().enumerate().take(8) {
+                    pc[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+                }
+                for (i, a) in addrs.iter().enumerate().take(8) {
+                    pc[64 + i * 8..64 + i * 8 + 8].copy_from_slice(&a.to_le_bytes());
+                }
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
+                d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, layout, 0, &[ds], &[]);
+                d.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+                d.cmd_dispatch(cb, groups[0], groups[1], groups[2]);
+            }
+            d.end_command_buffer(cb)?;
+            let si = vk::SubmitInfo {
+                command_buffer_count: 1,
+                p_command_buffers: [cb].as_ptr(),
+                ..Default::default()
+            };
+            self.anv_prime()?;
+            d.queue_submit(self.0.queue, &[si], self.0.fence)?;
+            d.wait_for_fences(&[self.0.fence], true, u64::MAX)?;
+            d.reset_fences(&[self.0.fence])?;
             Ok(())
         }
     }

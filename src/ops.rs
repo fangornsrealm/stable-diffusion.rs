@@ -957,32 +957,32 @@ impl VulkanEngine {
     fn set_wedged(&self) {
         self.wedged.store(true, std::sync::atomic::Ordering::Relaxed);
         self.vk.mark_wedged();
+        self.vk.clear_weights();
         eprintln!("sdrsc: Vulkan device lost — falling back to CPU for the rest of the run");
         crate::backend::blacklist("vulkan");
     }
 
     /// Upload inputs, run one kernel, copy the result out (the mirror of L0Engine::run1).
     fn run1(&self, name: &'static str, ins: &[&[f32]], scalars: &[u64], out_len: usize, groups: u32) -> Vec<f32> {
-        // Stage the operands + the output into device buffers; their addresses go to the kernels through
-        // the mapped address buffer (VulkanEngine::run).
-        let mut staged: Vec<(ash::vk::Buffer, ash::vk::DeviceMemory)> = Vec::with_capacity(ins.len() + 1);
-        let mut addrs: Vec<u64> = Vec::with_capacity(ins.len() + 1);
+        self.run1_addr(name, ins, &[], scalars, out_len, groups)
+    }
+
+    /// Like `run1`, but some operands are already device-resident: their device addresses are
+    /// passed through instead of staged. `staged` goes through the staging pool, `dev_addrs` is
+    /// used as-is.
+    fn run1_addr(&self, name: &'static str, staged: &[&[f32]], dev_addrs: &[u64], scalars: &[u64], out_len: usize, groups: u32) -> Vec<f32> {
+        let mut addrs: Vec<u64> = Vec::with_capacity(staged.len() + dev_addrs.len() + 1);
         let mut ok = true;
-        for d in ins {
-            match self.vk.alloc(d.len()) {
-                Ok(pair) => {
-                    if self.vk.upload(pair.0, d).is_err() { ok = false; break; }
-                    let a = self.vk.addr(pair.0);
-                    addrs.push(a);
-                    staged.push(pair);
-                }
+        for d in staged {
+            match self.vk.stage_in(d) {
+                Ok(a) => addrs.push(a),
                 Err(_) => { ok = false; break; }
             }
         }
-        let out_pair = if ok { self.vk.alloc(out_len).ok() } else { None };
+        addrs.extend_from_slice(dev_addrs);
+        let out_pair = if ok { self.vk.out_buffer(out_len).ok() } else { None };
         if let Some((b, _)) = &out_pair {
-            let a = self.vk.addr(*b);
-            addrs.push(a);
+            addrs.push(self.vk.addr(*b));
         }
         let r = if ok && out_pair.is_some() {
             self.vk.run(name, &addrs, scalars, [groups, 1, 1])
@@ -991,14 +991,17 @@ impl VulkanEngine {
         };
         let mut out = vec![0.0f32; out_len];
         if let Some((b, _)) = &out_pair {
-            if r.is_ok() && self.vk.download(*b, &mut out).is_err() {
+            if r.is_ok() {
+                if self.vk.download(*b, &mut out).is_err() {
+                    self.set_wedged();
+                }
+            } else {
                 self.set_wedged();
             }
         }
-        for (b, m) in staged.into_iter().chain(out_pair) {
+        if let Some((b, m)) = out_pair {
             self.vk.free(b, m);
         }
-        if r.is_err() { self.set_wedged(); }
         out
     }
 }
@@ -1026,9 +1029,18 @@ impl Engine for VulkanEngine {
         if groups > GEMM_MAX_GROUPS {
             return CpuEngine.gemm(x, w, bias, out);
         }
-        let res = self.run1("gemm", &[&x.data, &w.data, &bias_data],
-                            &[m as u64, n as u64, x.dims[x.dims.len() - 1] as u64, has_bias],
-                            out.data.len(), groups);
+        // The weight is uploaded ONCE and stays device-resident (VRAM on a dGPU); only the
+        // activation + bias + output travel through the staging pool per op.
+        let w_addr = match self.vk.weight_buf(w.id, &w.data) {
+            Ok((b, _)) => self.vk.addr(b),
+            Err(_) => {
+                self.set_wedged();
+                return CpuEngine.gemm(x, w, bias, out);
+            }
+        };
+        let res = self.run1_addr("gemm", &[&x.data, &bias_data], &[w_addr],
+                                  &[m as u64, n as u64, x.dims[x.dims.len() - 1] as u64, has_bias],
+                                  out.data.len(), groups);
         if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.gemm(x, w, bias, out); }
     }
 
