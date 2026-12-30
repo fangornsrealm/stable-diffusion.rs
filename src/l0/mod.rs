@@ -61,6 +61,8 @@ struct Inner {
     context: ffi::Ctx,
     queue: ffi::CmdQueue,
     list: ffi::CmdList,
+    #[allow(dead_code)]
+    fence: ffi::Fence,
     name: String,
     total_mem: usize,
     kernels: Mutex<HashMap<&'static str, Kernel>>,
@@ -136,8 +138,11 @@ impl L0 {
             ffi::check("zeCommandQueueCreate", (ze.zeCommandQueueCreate)(context, dev, (&qdesc as *const _ as *const c_void), &mut queue))?;
             let mut list = std::ptr::null_mut();
             ffi::check("zeCommandListCreateImmediate", (ze.zeCommandListCreateImmediate)(context, dev, (&qdesc as *const _ as *const c_void), &mut list))?;
+            // Verbatim as the rustingstrata backend: a fence is created after the queue, always.
+            let mut fence = std::ptr::null_mut();
+            ffi::check("zeFenceCreate", (ze.zeFenceCreate)(queue, (&ffi::FenceDesc::default() as *const _ as *const c_void), &mut fence))?;
 
-            let inner = Arc::new(Inner { ze, device: dev, wedged: std::sync::atomic::AtomicBool::new(false), context, queue, list, name, total_mem, kernels: Mutex::new(HashMap::new()) });
+            let inner = Arc::new(Inner { ze, device: dev, wedged: std::sync::atomic::AtomicBool::new(false), context, queue, list, fence, name, total_mem, kernels: Mutex::new(HashMap::new()) });
             Ok(L0(inner))
         }
     }
@@ -169,25 +174,33 @@ impl L0 {
     pub fn alloc_zeroed(&self, elems: usize) -> Result<Buf> {
         let bytes = (elems * 4).max(1);
         ensure!(bytes <= self.0.total_mem || bytes > 0, "alloc too large");
+        // **Shared** (zeMemAllocShared) buffers, as the rustingstrata reference uses by default.
+        // Probed on this machine (loader 1.32 / driver 1.17.39395, examples/l0_wedge_mode): the
+        // *device*-memory path (zeMemAllocDevice) wedges the GPU with DEVICE_LOST (0x70000001, a real
+        // engine hang per dmesg) whenever the total in-flight allocation is small (≲ 8 KiB); the
+        // shared path never wedged at any size (64 B .. 16 KiB x 5 runs each). SDRSC_L0_DEVALLOC=1
+        // restores the device path for A/B.
+        let dev = std::env::var_os("SDRSC_L0_DEVALLOC").is_some();
         unsafe {
             let mut p = std::ptr::null_mut();
             let d = ffi::DeviceMemAllocDesc::default();
             let dp = &d as *const _ as *const c_void;
-            ffi::check("zeMemAllocDevice", (self.0.ze.zeMemAllocDevice)(
-                self.0.context, dp, bytes, 256, self.0.device, &mut p))?;
-            ensure!(!p.is_null(), "zeMemAllocDevice returned null");
-            // Zero through the loader's ordered-transfer path (a copy, not a fill — the experimental
-            // loader's fill on the immediate list drops the first write from the host's view).
-            let mut zeros = [0u8; 4096];
-            let mut c = bytes;
-            let mut off = 0usize;
-            while c > 0 {
-                let n = c.min(zeros.len());
-                ffi::check("zeCommandListAppendMemoryCopy", (self.0.ze.zeCommandListAppendMemoryCopy)(
-                    self.0.list, (p as usize + off) as *mut c_void, zeros.as_ptr() as *const c_void, n, std::ptr::null_mut(), 0, std::ptr::null()))?;
-                off += n;
-                c -= n;
+            if dev {
+                ffi::check("zeMemAllocDevice", (self.0.ze.zeMemAllocDevice)(
+                    self.0.context, dp, bytes, 256, self.0.device, &mut p))?;
+            } else {
+                let mut h = ffi::HostMemAllocDesc::default();
+                let hp = &h as *const _ as *const c_void;
+                ffi::check("zeMemAllocShared", (self.0.ze.zeMemAllocShared)(
+                    self.0.context, dp, hp, bytes, 256, self.0.device, &mut p))?;
             }
+            ensure!(!p.is_null(), "alloc returned null");
+            // Zero verbatim as the rustingstrata backend does: ONE AppendMemoryFill of the whole
+            // buffer, then a HostSynchronize. (An earlier version copied zeros in 4 KiB chunks; the
+            // many appended copies per allocation are what wedged the loader with DEVICE_LOST.)
+            let z = [0u8; 1];
+            ffi::check("zeCommandListAppendMemoryFill", (self.0.ze.zeCommandListAppendMemoryFill)(
+                self.0.list, p, z.as_ptr() as *const c_void, 1, bytes, std::ptr::null_mut(), 0, std::ptr::null_mut()))?;
             self.sync()?;
             Ok(Buf { l0: self.clone(), ptr: p, len: elems })
         }
@@ -216,11 +229,17 @@ impl L0 {
     }
 
     fn kernel(&self, name: &'static str) -> Result<ffi::Kernel> {
-        let mut ks = self.0.kernels.lock().unwrap();
-        if let Some(k) = ks.get(name) {
-            return Ok(k.kernel);
+        // Verbatim as the rustingstrata backend's kernel(): cache lookup, then create.
+        {
+            let ks = self.0.kernels.lock().unwrap();
+            if let Some(k) = ks.get(name) {
+                return Ok(k.kernel);
+            }
         }
-        drop(ks);
+        // Do NOT hold the kernels Mutex across zeModuleCreate: the rustingstrata backend documents
+        // that the experimental loader's zeModuleCreate corrupts memory if a Rust mutex is held
+        // across it, and holding it here wedged the device with DEVICE_LOST on the first launch of
+        // every kernel (probed: hold -> hang/DEVICE_LOST 3/3, no lock -> 200/200 launches ok).
         let ze = self.0.ze;
         unsafe {
             let mut md = ffi::ModuleDesc::default();
@@ -236,11 +255,20 @@ impl L0 {
             kd.name = cname.as_ptr();
             let mut kernel = std::ptr::null_mut();
             ffi::check("zeKernelCreate", (ze.zeKernelCreate)(module, (&kd as *const _ as *const c_void), &mut kernel))?;
-            // 256-thread workgroups, matching the kernels' expectations.
+            // 256-thread workgroups, matching the kernels' expectations. The reference checks the
+            // result; do the same.
             if let Some(f) = ze.zeKernelSetGroupSize {
-                f(kernel, 256, 1, 1);
+                ffi::check("zeKernelSetGroupSize", f(kernel, 256, 1, 1))?;
             }
-            let mut ks = self.0.kernels.lock().unwrap();
+            // Verbatim as the reference: tell the driver the kernel accesses host/device/shared
+            // allocations through the pointers pushed with zeKernelSetArgumentValue, always.
+            if let Some(set_ind) = ze.zeKernelSetIndirectAccess {
+                let r = unsafe { set_ind(kernel, 1 | 2 | 4) };
+                if r != ffi::ZE_RESULT_SUCCESS && std::env::var_os("SDRSC_L0_WEDGE_LOG").is_some() {
+                    eprintln!("DBG zeKernelSetIndirectAccess({name}) -> {r:#x}");
+                }
+            }
+            let mut ks = self.0.kernels.lock().unwrap_or_else(|e| e.into_inner());
             ks.insert(name, Kernel { module, kernel });
             Ok(kernel)
         }
@@ -262,7 +290,13 @@ impl L0 {
     fn set_args(&self, kernel: ffi::Kernel, args: &[(u32, u64)]) -> Result<()> {
         unsafe {
             for &(i, v) in args {
-                let r = (self.0.ze.zeKernelSetArgumentValue)(kernel, i as u32, 8, &v as *const u64 as *const c_void);
+                // The width the kernel declares: pointers 8, u32/float scalars 4 (the reference's
+                // set_arg takes the width per argument; here args are untyped u64s, so the value
+                // itself decides — a pointer never fits in 4 bytes, a scalar always does).
+                let bytes = if v > u32::MAX as u64 { 8 } else { 4 };
+                let mut b = [0u8; 8];
+                b[..bytes].copy_from_slice(&v.to_le_bytes()[..bytes]);
+                let r = (self.0.ze.zeKernelSetArgumentValue)(kernel, i as u32, bytes, b.as_ptr() as *const c_void);
                 ffi::check("zeKernelSetArgumentValue", r)?;
             }
         }
@@ -272,19 +306,14 @@ impl L0 {
 
 impl Drop for L0 {
     fn drop(&mut self) {
+        // Like the rustingstrata reference backend, this leaks every handle on drop: the process-global
+        // loader (dlopen'd, refcounted) tears down driver state when the *last* handle in the process is
+        // destroyed, and a second L0 instance in the same process then segfaults in zeKernelDestroy on
+        // its way out (probed deterministically with examples/l0_stress: two engines -> SIGSEGV in the
+        // driver; the reference never destroys handles and never crashes). Leaking the context/queue/list
+        // keeps the driver state alive for the process's lifetime; a wedged device leaks too (as before).
         if self.0.wedged.load(std::sync::atomic::Ordering::Relaxed) {
-            return; // device lost: tearing down the context would crash; leak instead
-        }
-        // Buffers keep the Arc<Inner> alive, so this runs after all Bufs are dropped.
-        let ze = self.0.ze;
-        unsafe {
-            for k in self.0.kernels.lock().unwrap().values() {
-                let _ = (ze.zeKernelDestroy)(k.kernel);
-                let _ = (ze.zeModuleDestroy)(k.module);
-            }
-            let _ = (ze.zeCommandListDestroy)(self.0.list);
-            let _ = (ze.zeCommandQueueSynchronize)(self.0.queue, u64::MAX);
-            let _ = (ze.zeContextDestroy)(self.0.context);
+            return; // device lost: freeing would crash; leak instead
         }
     }
 }

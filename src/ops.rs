@@ -334,7 +334,7 @@ impl L0Engine {
         Ok(L0Engine { l0, wedged: std::sync::atomic::AtomicBool::new(false) })
     }
 
-    fn is_wedged(&self) -> bool {
+    pub fn is_wedged(&self) -> bool {
         self.wedged.load(std::sync::atomic::Ordering::Relaxed)
     }
 
@@ -353,8 +353,14 @@ impl L0Engine {
         for (i, b) in bufs.iter().enumerate() {
             args.push((i as u32, b.addr()));
         }
+        // The output buffer is the kernel's next pointer argument (index ins.len()), *before* the
+        // trailing scalars — the kernels declare it between the inputs and the scalars (e.g. gemm:
+        // x, w, bias, out, m, n, k, has_bias). Without it every scalar lands one slot early: the
+        // kernel reads `out` as a small integer (a garbage device pointer) and faults the device
+        // (DEVICE_LOST 0x70000001 at the next sync).
+        args.push((bufs.len() as u32, ob.addr()));
         for (i, s) in scalars.iter().enumerate() {
-            args.push((bufs.len() as u32 + i as u32, *s));
+            args.push((bufs.len() as u32 + 1 + i as u32, *s));
         }
         match self.l0.run(name, &args, [groups, 1, 1]) {
             Ok(()) => {}
