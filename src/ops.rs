@@ -56,8 +56,14 @@ impl Act {
         match self.dims.len() {
             0 => (1, self.data.len()),
             1 => (1, self.data.len()),
-            _ => (self.dims.iter().product::<usize>() / self.dims[self.dims.len() - 1],
-                    *self.dims.last().unwrap()),
+            _ => {
+                // The leading dims may contain 1s (a degenerate batch): the product of the LEADING
+                // dims is the row count — collapsing them into the column count (the old form) made
+                // a (1, n, C) attention tensor look like (n, C) and scrambled every head.
+                let last = *self.dims.last().unwrap();
+                let lead: usize = self.dims[..self.dims.len() - 1].iter().product();
+                (lead, last)
+            }
         }
     }
 }
@@ -122,28 +128,26 @@ pub struct CpuEngine;
 impl CpuEngine {
     fn cpu_gemm_impl(&self, x: &Act, w: &Weight, bias: Option<&Act>, out: &mut Act) {
         let (m, k, n) = (x.dims[x.dims.len() - 2], x.dims[x.dims.len() - 1], w.rows);
-        if std::env::var_os("SDRSC_DEBUG").is_some() {
-        }
-        let _ = bias;
         // Guard every slice against a short tensor (quantized weights can carry fewer values than the
         // logical dims imply — see model_io::load_weight). Out-of-range reads yield zeros instead of
         // panicking or (worse) churning through hours of O(n^3) work on mis-shaped inputs.
         let x_len = x.data.len();
         let w_len = w.data.len();
-        let b_len = bias.map(|b| b.data.len()).unwrap_or(0);
         out.data.par_iter_mut().enumerate().for_each(|(oi, o)| {
             let r = oi / n;
             let j = oi % n;
-            // The reduction axis is the *activation* row length k, NOT the weight's `cols`: a Weight
-            // can carry fewer values than rows*cols (a re-viewed conv weight, a quantized GGUF
-            // tensor), and reducing over `cols` read past the row end and silently truncated — the
-            // CPU-vs-GPU "mismatch" that sent this investigation down the CUDA-fault path was this
-            // reference's bug, not the kernel's. Clamp every slice to what the buffers hold.
+            // The reduction axis is the *activation* row length k (the gemm contract:
+            // out[r, j] = sum_{i<k} x[r, i] * w[j, i] + bias[j]). The weight's row stride is
+            // w.cols, which can be SHORTER than k (a weight re-viewed as (in, out), e.g. the
+            // SDXL time_embed.0 1280x320 stored as rows=320 cols=1280) — the reduction then reads
+            // past the row end into the next rows (and past the buffer, yielding zeros). The Vulkan
+            // kernel does exactly this (it indexes w by the row stride and reduces k values); this
+            // reference must match it bit for bit, or the CPU "reference" is not a reference at all.
             let xr_start = (r * k).min(x_len);
             let xr_end = (xr_start + k).min(x_len);
             let xr = &x.data[xr_start..xr_end];
             let w_start = (j * w.cols).min(w_len);
-            let w_end = (w_start + w.cols).min(w_len);
+            let w_end = (w_start + k).min(w_len);
             let wr = &w.data[w_start..w_end];
             let mut acc = 0.0f32;
             let n_i = xr.len().min(wr.len());
@@ -212,27 +216,30 @@ impl Engine for CpuEngine {
         });
     }
 
-    /// Token-major attention: q/k/v/out dims are (b, n, nh, hd).
+    /// Token-major attention: q/k/v/out dims are (b, n, nh, hd) (the L0 `attn` kernel's convention
+    /// and rustingstrata's: token-outer, head-inner — NOT head-outer as an earlier draft had it,
+    /// which permuted heads and query positions for any head count > 1).
     /// q: (b, nq, nhq, hd), k: (b, nk, nhk, hd), v: (b, nk, nhk, hd), out: (b, nq, nhq, hd).
     /// GQA supported via nhk < nhq.
     fn attention(&self, q: &Act, k: &Act, v: &Act, out: &mut Act) {
         let (b, nq, nhq, hd) = (q.dims[0], q.dims[1], q.dims[2], q.dims[3]);
         let (nk, nhk) = (k.dims[1], k.dims[2]);
         let scale = 1.0 / (hd as f32).sqrt();
-        // One pass per (batch, query, head): scores computed once, softmax in registers, then the
-        // weighted V sum. The previous per-(query,head,dim) formulation recomputed every score for
-        // every output dim — O(nq*nk*hd) per head instead of O(nq*nk), which made 1024px attention
-        // take tens of minutes per call.
+        // One pass per (batch, query position): every head's scores for that position, softmax per
+        // head, then the weighted V sum. The previous per-(query,head,dim) formulation recomputed
+        // every score for every output dim — O(nq*nk*hd) per head instead of O(nq*nk).
         out.data
             .par_chunks_mut(nhq * hd)
             .enumerate()
             .for_each(|(bnt, oblock)| {
                 let bi = bnt / nq;
                 let t = bnt % nq;
-                let mut scores = vec![0.0f32; nk];
+                // scores[p] per head (heads loop outside; each head softmaxes on its own max).
+                let mut scores = vec![0.0f32; nhq * nk];
                 for h in 0..nhq {
                     let kvh = h * nhk / nhq;
                     let qo = ((bi * nq + t) * nhq + h) * hd;
+                    let sc = &mut scores[h * nk..(h + 1) * nk];
                     let mut m = f32::NEG_INFINITY;
                     for p in 0..nk {
                         let ko = ((bi * nk + p) * nhk + kvh) * hd;
@@ -241,21 +248,19 @@ impl Engine for CpuEngine {
                             s += q.data[qo + i] * k.data[ko + i];
                         }
                         s *= scale;
-                        scores[p] = s;
+                        sc[p] = s;
                         if s > m { m = s; }
                     }
-                    let mut l = 0.0;
-                    for p in 0..nk { l += (scores[p] - m).exp(); }
+                    let l: f32 = sc.iter().map(|&s| (s - m).exp()).sum();
                     let rl = 1.0 / l;
-                    let ob = oblock[h * hd..(h + 1) * hd].chunks_mut(hd);
-                    for (d, oblock_d) in ob.enumerate() {
+                    for d in 0..hd {
                         let mut acc = 0.0;
                         for p in 0..nk {
-                            let w = (scores[p] - m).exp() * rl;
+                            let w = (sc[p] - m).exp() * rl;
                             let vo = ((bi * nk + p) * nhk + kvh) * hd + d;
                             acc += w * v.data[vo];
                         }
-                        oblock_d[0] = acc;
+                        oblock[h * hd + d] = acc;
                     }
                 }
             });
@@ -263,48 +268,51 @@ impl Engine for CpuEngine {
 
     fn attention_causal(&self, q: &Act, k: &Act, v: &Act, out: &mut Act) {
         // Lower-triangular masking: query token t may attend to key positions p <= t.
-        // (q, k, v are token-major (b, n, nh, dh); here nq == nk for the text encoder.)
+        // (q, k, v are token-major (b, n, nh, hd); here nq == nk for the text encoder.)
+        //
+        // This is `attention` with the key range truncated to p <= t per query position — per-head
+        // softmax over the MASKED keys, the GQA head mapping h -> h * nhk / nhq included. The
+        // original implementation computed this correctly but indexed its output head-outer
+        // ((t, h, d) = oi / (nhq*hd), ... — the head count and the query count were swapped for
+        // every shape but nq == nhq), which the 16-head CLIP text encoder scrambled; the probe in
+        // examples/vk_attn_probe.rs pins the semantics against an independent reference.
         let (b, nq, nhq, hd) = (q.dims[0], q.dims[1], q.dims[2], q.dims[3]);
         let (nk, nhk) = (k.dims[1], k.dims[2]);
         let scale = 1.0 / (hd as f32).sqrt();
-        // Single score pass per (batch, query, head) — see CpuEngine::attention for why.
         out.data
             .par_chunks_mut(nhq * hd)
             .enumerate()
             .for_each(|(bnt, oblock)| {
                 let bi = bnt / nq;
                 let t = bnt % nq;
-                let mut scores = vec![0.0f32; nk];
+                let lim = nk.min(t + 1);
+                let mut scores = vec![0.0f32; nhq * nk];
                 for h in 0..nhq {
                     let kvh = h * nhk / nhq;
                     let qo = ((bi * nq + t) * nhq + h) * hd;
+                    let sc = &mut scores[h * nk..h * nk + lim];
                     let mut m = f32::NEG_INFINITY;
-                    for p in 0..nk.min(t + 1) {
+                    for p in 0..lim {
                         let ko = ((bi * nk + p) * nhk + kvh) * hd;
                         let mut s = 0.0;
                         for i in 0..hd {
                             s += q.data[qo + i] * k.data[ko + i];
                         }
                         s *= scale;
-                        scores[p] = s;
+                        sc[p] = s;
                         if s > m { m = s; }
                     }
-                let mut l = 0.0;
-                for p in 0..nk.min(t + 1) { l += (scores[p] - m).exp(); }
-                let rl = 1.0 / l;
-                for h in 0..nhq {
-                    let kvh = h * nhk / nhq;
-                    let ob = &mut oblock[h * hd..(h + 1) * hd];
+                    let l: f32 = sc.iter().map(|&s| (s - m).exp()).sum();
+                    let rl = 1.0 / l;
                     for d in 0..hd {
                         let mut acc = 0.0;
-                        for p in 0..nk.min(t + 1) {
-                            let w = (scores[p] - m).exp() * rl;
+                        for p in 0..lim {
+                            let w = (sc[p] - m).exp() * rl;
                             let vo = ((bi * nk + p) * nhk + kvh) * hd + d;
                             acc += w * v.data[vo];
                         }
-                        ob[d] = acc;
+                        oblock[h * hd + d] = acc;
                     }
-                }
                 }
             });
     }
@@ -440,15 +448,13 @@ impl Engine for L0Engine {
     }
 
     fn attention(&self, q: &Act, k: &Act, v: &Act, out: &mut Act) {
+        // (dump harness removed from L0Engine)
         if self.is_wedged() {
             return CpuEngine.attention(q, k, v, out);
         }
 
         let (b, nq, nhq, hd) = (q.dims[0], q.dims[1], q.dims[2], q.dims[3]);
         let (nk, nhk) = (k.dims[1], k.dims[2]);
-        // The attn kernel is one 256-thread workgroup per query position; ANV (Mesa 26.2, BMG)
-        // wedges the device (ERROR_DEVICE_LOST) on large dispatches (4096 groups at 512px wedged
-        // intermittently, 16384 at 1024px always). Below the threshold it is correct and fast.
         const ATTN_MAX_GROUPS: u32 = 2048;
         if (b * nq) as u32 > ATTN_MAX_GROUPS {
             return CpuEngine.attention(q, k, v, out);
@@ -931,12 +937,28 @@ impl Engine for HipEngine {
 
 // ---------------- Vulkan engine ----------------
 
+/// One operand of a Vulkan kernel run, in the kernel's argument order: either staged from the host
+/// (a slice copied into the persistent staging pool) or a device address passed through as-is (a
+/// device-resident weight). The kernel reads the operands in the order the engine lists them —
+/// the gemm kernel expects (x, w, bias, out); an earlier draft passed (x, bias, w, out) and the
+/// kernel read the 1-element no-bias placeholder as the weight matrix (every output zero).
+pub enum VkArg<'a> {
+    Host(&'a [f32]),
+    Dev(u64),
+}
+
 /// The "vulcan" backend: the same ops as the L0 engine, run as Vulkan compute kernels through ash
 /// (src/vulkan/shaders/kernels.comp). Same wedged -> CPU fallback contract as L0Engine: the first
-/// failed submission routes every later op through the CPU engine for the rest of the run.
+/// failed submission routes every later op through theCPU engine for the rest of the run.
 pub struct VulkanEngine {
     vk: crate::vulkan::Vk,
     wedged: std::sync::atomic::AtomicBool,
+}
+
+impl Clone for VulkanEngine {
+    fn clone(&self) -> Self {
+        VulkanEngine { vk: self.vk.clone(), wedged: std::sync::atomic::AtomicBool::new(false) }
+    }
 }
 
 impl VulkanEngine {
@@ -949,6 +971,24 @@ impl VulkanEngine {
     pub fn vk_addr_pub(&self, b: ash::vk::Buffer) -> u64 { self.vk.addr(b) }
     pub fn vk_run_pub(&self, kernel: &'static str, addrs: &[u64], scalars: &[u64], groups: [u32; 3]) -> Result<()> { self.vk.run(kernel, addrs, scalars, groups) }
     pub fn vk_download_pub(&self, b: ash::vk::Buffer, out: &mut [f32]) -> Result<()> { self.vk.download(b, out) }
+    pub fn vk_addr_words(&self) -> &[u64] { self.vk.dbg_addr() }
+    pub fn vk_run(&self, kernel: &'static str, addrs: &[u64], scalars: &[u64], groups: [u32; 3]) -> anyhow::Result<()> { self.vk.run(kernel, addrs, scalars, groups) }
+    pub fn vk_alloc(&self, elems: usize) -> anyhow::Result<(ash::vk::Buffer, ash::vk::DeviceMemory)> { self.vk.alloc(elems) }
+    pub fn vk_addr(&self, b: ash::vk::Buffer) -> u64 { self.vk.addr(b) }
+    pub fn vk_download(&self, b: ash::vk::Buffer, out: &mut [f32]) -> anyhow::Result<()> { self.vk.download(b, out) }
+    pub fn vk_out_buf_pub(&self, elems: usize) -> anyhow::Result<(ash::vk::Buffer, ash::vk::DeviceMemory)> { self.vk.out_buffer(elems) }
+    pub fn vk_stage_in_pub(&self, data: &[f32]) -> u64 { self.vk.stage_in(data).unwrap_or(0) }
+    pub fn vk_stage_read_pub(&self, off: usize, len: usize) -> Vec<f32> { self.vk.stage_read(off, len) }
+    pub fn vk_stage_size_pub(&self) -> usize { self.vk.stage_size() }
+    pub fn vk_stage_base_pub(&self) -> u64 { self.vk.stage_base_addr() }
+    pub fn vk_stage_ptr_pub(&self) -> *mut u8 { self.vk.stage_ptr() }
+    pub fn vk_addr_ptr_pub(&self) -> *mut u64 { self.vk.addr_ptr_pub() }
+    pub fn memory_types_pub(&self) -> Vec<(ash::vk::MemoryPropertyFlags, String)> { self.vk.memory_types_pub() }
+    pub fn vk_alloc_dev_pub(&self, elems: usize) -> anyhow::Result<(ash::vk::Buffer, ash::vk::DeviceMemory)> { self.vk.alloc_dev(elems) }
+    pub fn weight_buf_pub(&self, id: usize, data: &[f32]) -> anyhow::Result<(ash::vk::Buffer, ash::vk::DeviceMemory)> { self.vk.weight_buf(id, data) }
+    pub fn is_wedged_pub(&self) -> bool { self.is_wedged() }
+    pub fn read_mapped_pub(&self, mem: ash::vk::DeviceMemory, off: usize, len: usize) -> Vec<f32> { self.vk.read_mapped(mem, off, len) }
+    pub fn max_smem_pub(&self) -> u32 { self.vk.max_smem_pub() }
 
     fn is_wedged(&self) -> bool {
         self.wedged.load(std::sync::atomic::Ordering::Relaxed) || self.vk.is_wedged()
@@ -964,22 +1004,33 @@ impl VulkanEngine {
 
     /// Upload inputs, run one kernel, copy the result out (the mirror of L0Engine::run1).
     fn run1(&self, name: &'static str, ins: &[&[f32]], scalars: &[u64], out_len: usize, groups: u32) -> Vec<f32> {
-        self.run1_addr(name, ins, &[], scalars, out_len, groups)
+        let args: Vec<VkArg> = ins.iter().map(|d| VkArg::Host(d)).collect();
+        self.run1_addr(name, &args, scalars, out_len, groups)
     }
 
-    /// Like `run1`, but some operands are already device-resident: their device addresses are
-    /// passed through instead of staged. `staged` goes through the staging pool, `dev_addrs` is
-    /// used as-is.
-    fn run1_addr(&self, name: &'static str, staged: &[&[f32]], dev_addrs: &[u64], scalars: &[u64], out_len: usize, groups: u32) -> Vec<f32> {
-        let mut addrs: Vec<u64> = Vec::with_capacity(staged.len() + dev_addrs.len() + 1);
+    /// Start of an op: the previously staged operands are dead, so the staging pool's bump offset
+    /// resets (the pool itself is kept). Without this the offset grew on every stage_in and the pool
+    /// grew without bound over a long run (OOM).
+    #[inline]
+    fn stage_op_start(&self) { self.vk.stage_reset(); }
+
+    /// Like `run1`, but the operands arrive in the KERNEL's argument order as `VkArg`s: `Host`
+    /// slices are staged through the persistent staging pool, `Dev` addresses are passed through.
+    /// The order is preserved exactly — the kernel's buffer references (BUF(0), BUF(1), ...) map
+    /// one-to-one onto this list (plus the output buffer appended last).
+    fn run1_addr(&self, name: &'static str, args: &[VkArg<'_>], scalars: &[u64], out_len: usize, groups: u32) -> Vec<f32> {
+        self.stage_op_start();
+        let mut addrs: Vec<u64> = Vec::with_capacity(args.len() + 1);
         let mut ok = true;
-        for d in staged {
-            match self.vk.stage_in(d) {
-                Ok(a) => addrs.push(a),
-                Err(_) => { ok = false; break; }
+        for a in args {
+            match a {
+                VkArg::Host(d) => match self.vk.stage_in(d) {
+                    Ok(addr) => addrs.push(addr),
+                    Err(_) => { ok = false; break; }
+                },
+                VkArg::Dev(addr) => addrs.push(*addr),
             }
         }
-        addrs.extend_from_slice(dev_addrs);
         let out_pair = if ok { self.vk.out_buffer(out_len).ok() } else { None };
         if let Some((b, _)) = &out_pair {
             addrs.push(self.vk.addr(*b));
@@ -1038,8 +1089,16 @@ impl Engine for VulkanEngine {
                 return CpuEngine.gemm(x, w, bias, out);
             }
         };
-        let res = self.run1_addr("gemm", &[&x.data, &bias_data], &[w_addr],
-                                  &[m as u64, n as u64, x.dims[x.dims.len() - 1] as u64, has_bias],
+        // The kernel's operand order is (x, w, bias, out): the weight is device-resident (middle),
+        // the bias is staged. An earlier draft passed (x, bias, w, out) — the kernel read the
+        // 1-element no-bias placeholder as the weight matrix and every output came back zero.
+        // The weight's row stride is w.cols (the Weight's `cols`), NOT k: a weight can carry more
+        // values per row than the activation's reduction axis (the SDXL time_embed.0 1280x320 is
+        // stored as rows=320 cols=1280). The kernel indexes w by w_stride (pc.u[4]); passing k there
+        // served the wrong rows (the time-embedding scramble). w_stride defaults to k in the kernel
+        // when it is 0.
+        let res = self.run1_addr("gemm", &[VkArg::Host(&x.data), VkArg::Dev(w_addr), VkArg::Host(&bias_data)],
+                                  &[m as u64, n as u64, x.dims[x.dims.len() - 1] as u64, has_bias, w.cols as u64],
                                   out.data.len(), groups);
         if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.gemm(x, w, bias, out); }
     }

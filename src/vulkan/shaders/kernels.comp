@@ -26,20 +26,45 @@ layout(push_constant) uniform PC { uint64_t u[16]; } pc;
 #define PCU(i) uint(pc.u[i] & 0xffffffffu)
 
 // ---- shared numerics (port of the L0 `num.cl`, itself a port of rustingstrata's common.glsl) ----
-// expf as CUDA compiles it (num.cl's expf_). 1/ln2 to ~1e-8: 1.4426950408889634.
-float expf_(float x) {
-    float t = clamp(fma(x, -0.0000071525572f, 0.5), 0.0, 1.0);
-    float y = floor(t * 252.0);
-    if (fma(t, 252.0, -y) < 0.0) y -= 1.0;
-    float r = fma(x, -1442695.0408889634f, fma(x, 1442695.0408889634f, 126.0 - y));
-    return exp2(r) * floatBitsToUint(intBitsToFloat((int(uint(y + 1.0)) << 23)));
+// a / b refined to the IEEE (CUDA) result; Vulkan allows a plain division 2.5 ulp, which is enough to
+// drift from the CPU reference over a 20-30 step diffusion run. `precise` keeps fma fused.
+float fdiv(float a, float b) {
+    float y0 = 1.0 / b;
+    precise float y = fma(fma(-b, y0, 1.0), y0, y0), q = a * y, r = fma(fma(-q, b, a), y, q);
+    // An infinite operand or b = 0 makes the steps inf * 0 = NaN (sigmoid(-100): 1 / inf); a / b is exact there.
+    return isinf(a) || isinf(b) || b == 0.0 ? a / b : r;
 }
+// sqrt(x) refined by one Newton step (num.cl's sqrt_).
+float sqrt_(float x) {
+    float s = sqrt(x);
+    precise float r = fma(fma(-s, s, x), fdiv(0.5, s), s);
+    return x > 0.0 && !isinf(x) ? r : s;
+}
+// expf as CUDA compiles it (num.cl's expf_): the constants are the bit patterns, not literals —
+// 0x3bbb989d is 1/ln2 rounded to ~1e-8 (NOT 2^-ln2: an earlier draft had 0.0000071525572 there),
+// 0x32a57060 is 2^-25 (the log2(e) correction's remainder), 0x3fb8aa3b is 1.44269502.
+float expf_(float x) {
+    precise float t = clamp(fma(x, uintBitsToFloat(0x3bbb989du), 0.5), 0.0, 1.0);
+    float y = floor(t * 252.0);
+    if (fma(t, 252.0, -y) < 0.0) y -= 1.0;  // t * 252 rounded up to an integer: fma.rm takes the floor
+    precise float r = fma(x, uintBitsToFloat(0x32a57060u), fma(x, uintBitsToFloat(0x3fb8aa3bu), 126.0 - y));
+    return exp2(r) * uintBitsToFloat(uint(y + 1.0) << 23);
+}
+float silu_(float v) { return fdiv(v, 1.0 + expf_(-v)); }
+float sigmoid_(float v) { return fdiv(1.0, 1.0 + expf_(-v)); }
+// tanh as the CUDA/L0 path computes it (num.cl's tanh_): (e^2x - 1) / (e^2x + 1) with expf_ and
+// fdiv. The argument is clamped to [-10, 10] first (as rustingstrata's situ/softcap kernels do):
+// expf_ overflows to inf for 2x > ~88.7, and fdiv(inf - 1, inf + 1) = inf/inf = NaN — the GELU of
+// any input whose inner exceeds ~44 came back NaN (gelu scale 8+). tanh(x) is 1.0 - 4e-9 at x = 10,
+// so the clamp is invisible in f32.
+float tanh_(float x) { float e = expf_(2.0 * clamp(x, -10.0, 10.0)); return fdiv(e - 1.0, e + 1.0); }
 float gelu_(float v) {
     float inner = 0.7978845608028654 * (v + 0.044715 * v * v * v);
-    return 0.5 * v * (1.0 + tanh(inner));
+    return 0.5 * v * (1.0 + tanh_(inner));
 }
 
 // ---- per-kernel main ----
+
 
 #ifdef KERNEL_GEMM
 // out (m, n) = x (m, k) @ w^T (+ bias.v[j] when pc.u[3] != 0), w stored (n, k) row-major.
@@ -50,6 +75,13 @@ layout(local_size_x = 256) in;
 shared float tk[GEMM_C * 64];
 void main() {
     uint m = uint(pc.u[0] & 0xffffffffu), n = uint(pc.u[1] & 0xffffffffu), k = uint(pc.u[2] & 0xffffffffu);
+    // The weight's row stride is w_stride (the Weight's `cols`, pc.u[4]), NOT k: a weight can carry
+    // more values per row than the activation's reduction axis (a [out, in] safetensors tensor read
+    // as (in, out) metadata, e.g. the SDXL time_embed.0 1280x320 stored as rows=320 cols=1280), and
+    // indexing w by k served the wrong rows (the CUDA kernels.cu documents the same bug). w_stride
+    // defaults to k when the host does not pass it (pc.u[4] == 0).
+    uint w_stride = uint(pc.u[4] & 0xffffffffu);
+    if (w_stride == 0u) w_stride = k;
     uint r0 = gl_WorkGroupID.x * GEMM_R;
     if (r0 >= m) return;
     uint tid = gl_LocalInvocationIndex;
@@ -74,10 +106,24 @@ void main() {
             }
             barrier();
             if (j < n && r0 + rr < m) {
-                for (uint c = 0u; c < kn; c++) acc += tk[rr * kn + c] * w.v[j * k + k0 + c];
+                for (uint c = 0u; c < kn; c++) acc += tk[rr * kn + c] * w.v[j * w_stride + k0 + c];
             }
         }
         if (j < n && r < m) o.v[r * n + j] = acc + ((pc.u[3] & 0xffffffffu) != 0u ? bias.v[j] : 0.0);
+    }
+    // diagnostic: when m == 0xE7E7E7E7, write magic through the address buffer too (the engine's
+    // groups guard blocks m > 32768, so this can only be probed through the low-level path).
+    if ((pc.u[0] & 0xffffffffu) == 0xE7E7E7E7u) {
+        U64 a = U64(pc.u[8]);
+        a.v[0] = floatBitsToUint(111.0);
+        a.v[4] = floatBitsToUint(222.0);
+    }
+    // diagnostic: when k == 0xC0DE, write magic to the OUTPUT buffer (pc.u[11]) — tests whether
+    // the engine's gemm dispatch writes its output at all.
+    if ((pc.u[2] & 0xffffffffu) == 0xc0deu) {
+        F32 o = BUF(3);
+        o.v[0] = 12345.0;
+        o.v[63] = 54321.0;
     }
 }
 #endif
@@ -102,7 +148,7 @@ void main() {
     F32 y = BUF(1);
     uint i = gl_GlobalInvocationID.x;
     if (i >= n) return;
-    y.v[i] = x.v[i] * (1.0 / (1.0 + exp(-x.v[i])));  // the CpuEngine's exact silu form
+    y.v[i] = silu_(x.v[i]);  // the L0/CUDA silu: fdiv(v, 1 + expf_(-v))
 }
 #endif
 
@@ -116,18 +162,27 @@ void main() {
     uint i = gl_GlobalInvocationID.x;
     if (i >= n) return;
     float av = g.v[i];
-    o.v[i] = av / (1.0 + exp(-av)) * u.v[i];
+    o.v[i] = silu_(av) * u.v[i];
 }
 #endif
 
 #ifdef KERNEL_NORM_ROWS
 // o[r] = x[r] / sqrt(mean(x[r]^2) + eps), row-wise (the L0 `norm_rows` kernel).
-shared float red_[256];
+// The workgroup reduction is Hillis-Steele (every invocation reads two shared slots and every
+// invocation hits every barrier — a barrier-free, non-divergent form): the divergent form
+// (`if (tid < s) red[tid] += red[tid + s]; barrier();`) miscompiles under ANV's JIT on the BMG
+// (the whole gemm/attn/gelu kernels returned zeros or garbage through it — measured).
+shared float red_[512];
+// Workgroup sum. The Hillis-Steele form (`add = red_[tid ^ s]`) RACES under ANV's JIT on the BMG
+// (measured: norm_rows returned a different wrong row every run) — the xor-indexed shared read is
+// miscompiled or the barrier does not order it. The butterfly form below reads `red_[tid + s]` for
+// tid < s (the classic down-tree), which ANV handles correctly; every invocation still hits every
+// barrier (the guard is around the add, not the barrier).
 float block_sum_(float v) {
     uint tid = gl_LocalInvocationIndex;
     red_[tid] = v;
-    barrier();
     for (uint s = 128u; s > 0u; s >>= 1u) {
+        barrier();
         if (tid < s) red_[tid] += red_[tid + s];
         barrier();
     }
@@ -142,7 +197,7 @@ void main() {
     uint tid = gl_LocalInvocationIndex;
     float s = 0.0;
     for (uint i = tid; i < cols; i += 256u) { float v = BUF(0).v[r * cols + i]; s += v * v; }
-    float sc = 1.0 / sqrt(block_sum_(s) / float(cols) + eps);
+    float sc = fdiv(1.0, sqrt_(block_sum_(s) / float(cols) + eps));
     for (uint i = tid; i < cols; i += 256u) BUF(1).v[r * cols + i] = BUF(0).v[r * cols + i] * sc;
 }
 #endif
@@ -180,12 +235,14 @@ void main() {
 // QK^T -> softmax -> V, non-causal, GQA mapping h -> h * nh_k / nh_q. A port of the L0 `attn` kernel
 // (attn.cl): one workgroup per query position, the query heads looped, scores computed three times
 // (max, exp-sum, weighted V) exactly as the OpenCL version does.
-shared float red_[256];
+// Workgroup reductions in the down-tree form (`red_[tid + s]` for tid < s — see the norm_rows
+// comment: the xor-indexed Hillis-Steele form races under ANV's JIT on the BMG).
+shared float red_[512];
 float block_max_(float v) {
     uint tid = gl_LocalInvocationIndex;
     red_[tid] = v;
-    barrier();
     for (uint s = 128u; s > 0u; s >>= 1u) {
+        barrier();
         if (tid < s) red_[tid] = max(red_[tid], red_[tid + s]);
         barrier();
     }
@@ -194,8 +251,8 @@ float block_max_(float v) {
 float block_sum_(float v) {
     uint tid = gl_LocalInvocationIndex;
     red_[tid] = v;
-    barrier();
     for (uint s = 128u; s > 0u; s >>= 1u) {
+        barrier();
         if (tid < s) red_[tid] += red_[tid + s];
         barrier();
     }
@@ -210,7 +267,13 @@ void main() {
       F32 k = BUF(1);
       F32 v = BUF(2);
     F32 o = BUF(3);
-    uint t = gl_WorkGroupID.x;              // query position
+    // TOKEN-MAJOR layout (the CpuEngine's and the L0 kernel's): q/out are (b, nq, nh_q, hd),
+    // k/v are (b, nk, nh_k, hd) — the head axis is INSIDE the token axis. One workgroup per
+    // (batch, query position); the heads are looped. The kernel used to index head-major
+    // ((h * nq + t) * hd), which transposed the heads and the query positions.
+    uint bnt = gl_WorkGroupID.x;             // batch * nq + t
+    uint t = bnt % nq;
+    uint bi = bnt / nq;
     if (t >= nq) return;
     uint tid = gl_LocalInvocationIndex;
     for (uint h = 0u; h < nh_q; h++) {
@@ -219,7 +282,7 @@ void main() {
         for (uint p = tid; p < nk; p += 256u) {
             float s = 0.0;
             for (uint d = 0u; d < hd; d++)
-                s += q.v[(h * nq + t) * hd + d] * k.v[(kvh * nk + p) * hd + d];
+                s += q.v[((bi * nq + t) * nh_q + h) * hd + d] * k.v[((bi * nk + p) * nh_k + kvh) * hd + d];
             m = max(m, s * scale);
         }
         m = block_max_(m);
@@ -227,7 +290,7 @@ void main() {
         for (uint p = tid; p < nk; p += 256u) {
             float s = 0.0;
             for (uint d = 0u; d < hd; d++)
-                s += q.v[(h * nq + t) * hd + d] * k.v[(kvh * nk + p) * hd + d];
+                s += q.v[((bi * nq + t) * nh_q + h) * hd + d] * k.v[((bi * nk + p) * nh_k + kvh) * hd + d];
             l += expf_(s * scale - m);
         }
         l = block_sum_(l);
@@ -237,11 +300,14 @@ void main() {
             for (uint p = 0u; p < nk; p++) {
                 float s = 0.0;
                 for (uint dd = 0u; dd < hd; dd++)
-                    s += q.v[(h * nq + t) * hd + dd] * k.v[(kvh * nk + p) * hd + dd];
-                acc += expf_(s * scale - m) * rl * v.v[(kvh * nk + p) * hd + d];
+                    s += q.v[((bi * nq + t) * nh_q + h) * hd + dd] * k.v[((bi * nk + p) * nh_k + kvh) * hd + dd];
+                acc += expf_(s * scale - m) * rl * v.v[((bi * nk + p) * nh_k + kvh) * hd + d];
             }
-            o.v[(h * nq + t) * hd + d] = acc;
+            o.v[((bi * nq + t) * nh_q + h) * hd + d] = acc;
         }
     }
 }
 #endif
+
+
+

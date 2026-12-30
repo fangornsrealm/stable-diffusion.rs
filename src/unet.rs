@@ -278,7 +278,7 @@ impl ResBlock {
         let dump = |a: &Act, tag: &str| {
             if let Ok(p) = std::env::var("SDRSC_DUMP_RB") {
                 // dump exactly b1's six stages (first 320ch/32x32 resblock), then stop
-                if a.dims[1] == 320 && a.dims[2] == 32 && a.dims[3] == 32
+                if a.dims.len() == 4 && a.dims[1] == 320
                     && RB_DUMP_COUNT.fetch_add(1, Ordering::Relaxed) < 6
                 {
                     let bytes: Vec<u8> = a.data.iter().flat_map(|v| v.to_le_bytes()).collect();

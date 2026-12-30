@@ -231,9 +231,17 @@ impl RunContext {
         self.clip_dim
     }
     pub fn set_cond(&mut self, e: crate::tensor::Embeddings) {
+        if let Ok(p) = std::env::var("SDRSC_DUMP_COND") {
+            let bytes: Vec<u8> = e.data.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let _ = std::fs::write(format!("{}_cond", p), bytes);
+        }
         self.cond = Some(e);
     }
     pub fn set_uncond(&mut self, e: crate::tensor::Embeddings) {
+        if let Ok(p) = std::env::var("SDRSC_DUMP_COND") {
+            let bytes: Vec<u8> = e.data.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let _ = std::fs::write(format!("{}_uncond", p), bytes);
+        }
         self.uncond = Some(e);
     }
     pub fn cond(&self) -> Option<&crate::tensor::Embeddings> { self.cond.as_ref() }

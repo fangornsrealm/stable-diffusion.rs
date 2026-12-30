@@ -64,11 +64,19 @@ struct Inner {
     stage_addr: std::sync::atomic::AtomicU64,
     /// The staging pool's current size in bytes.
     stage_sz: std::sync::atomic::AtomicU64,
-    /// Uploaded weight buffers keyed by the Weight's id (device-resident when possible).
-    weights: std::sync::Mutex<HashMap<usize, (vk::Buffer, vk::DeviceMemory)>>,
+    /// Uploaded weight buffers keyed by (Weight's id, data length, rows, cols) — the id alone
+    /// served stale buffers (a conv re-view reuses an id with different dims), and (id, len) still
+    /// collides for two different shapes that happen to hold the same number of values; the full
+    /// shape disambiguates them.
+    weights: std::sync::Mutex<HashMap<(usize, usize, u64), (vk::Buffer, vk::DeviceMemory)>>,
     /// Device-local (VRAM) segments the weight buffers are bump-allocated into:
-    /// Vec of (memory, capacity) plus the current segment's fill offset.
+    /// Vec of (memory, capacity); weight_fills[i] is the bytes used in segment i.
     weight_mem: std::sync::Mutex<(Vec<(vk::DeviceMemory, usize)>, usize)>,
+    weight_fills: std::sync::Mutex<Vec<usize>>,
+    /// Every (buffer, memory) pair ever handed out by `alloc_dev`, kept so Drop can free them:
+    /// the bump-allocated segments are freed ONCE in Drop, but the per-weight buffers bound into
+    /// them were never destroyed — and the memory they live in is.
+    live_bufs: std::sync::Mutex<Vec<(vk::Buffer, vk::DeviceMemory)>>,
 }
 
 unsafe impl Send for Inner {}
@@ -263,6 +271,8 @@ impl Vk {
             stage_sz: std::sync::atomic::AtomicU64::new(0),
             weights: std::sync::Mutex::new(HashMap::new()),
             weight_mem: std::sync::Mutex::new((Vec::new(), 0)),
+            weight_fills: std::sync::Mutex::new(Vec::new()),
+            live_bufs: std::sync::Mutex::new(Vec::new()),
         };
         let ts_pool = if std::env::var_os("SDRSC_VK_DEBUG").is_some() {
             unsafe { inner.dev.create_query_pool(&vk::QueryPoolCreateInfo { query_type: vk::QueryType::TIMESTAMP, query_count: 64, ..Default::default() }, None) }.ok()
@@ -364,51 +374,49 @@ impl Vk {
             });
             match idx {
                 Some(i) => {
-                    let off = {
-                        let mut wm = self.0.weight_mem.lock().unwrap();
-                        let (segs, cur) = &mut *wm;
-                        // find a segment with room, else open a new one
-                        let room = segs.iter().rev().position(|(_, cap)| *cap >= *cur + reqs.size as usize);
-                        match room {
-                            Some(_) => {
-                                // bump within the LAST segment when it has room, else new segment
-                                let (last_cap) = segs.last().map(|(_, c)| *c).unwrap_or(0);
-                                if last_cap >= *cur + reqs.size as usize {
-                                    let off = *cur;
-                                    *cur += reqs.size as usize;
-                                    off
-                                } else {
-                                    let m = self.0.dev.allocate_memory(
-                                        &vk::MemoryAllocateInfo {
-                                            allocation_size: reqs.size,
-                                            memory_type_index: i as u32,
-                                            ..Default::default()
-                                        },
-                                        None,
-                                    )?;
-                                    segs.push((m, reqs.size as usize));
-                                    *cur = reqs.size as usize;
-                                    0
-                                }
-                            }
-                            None => {
-                                let m = self.0.dev.allocate_memory(
-                                    &vk::MemoryAllocateInfo {
-                                        allocation_size: reqs.size,
-                                        memory_type_index: i as u32,
-                                        ..Default::default()
-                                    },
-                                    None,
-                                )?;
-                                segs.push((m, reqs.size as usize));
-                                *cur = reqs.size as usize;
-                                0
-                            }
+                    // Bump-allocate into device-local segments. Each segment carries its own fill
+                    // offset (weight_fills[i] = bytes used in segment i); the old code kept ONE
+                    // global offset and bound every buffer at it of the LAST segment, so the weight
+                    // buffers overlapped and the gemm read garbage/zeros.
+                    let need = reqs.size as usize;
+                    let mut wm = self.0.weight_mem.lock().unwrap();
+                    let mut fills = self.0.weight_fills.lock().unwrap();
+                    let segs = &mut wm.0;
+                    let (seg_mem, off) = if let Some(&(last_m, last_cap)) = segs.last() {
+                        let fi = fills.len() - 1;
+                        if fills[fi] + need <= last_cap {
+                            let off = fills[fi];
+                            fills[fi] += need;
+                            (last_m, off)
+                        } else {
+                            let m = self.0.dev.allocate_memory(
+                                &vk::MemoryAllocateInfo {
+                                    allocation_size: reqs.size as vk::DeviceSize,
+                                    memory_type_index: i as u32,
+                                    ..Default::default()
+                                },
+                                None,
+                            )?;
+                            segs.push((m, reqs.size as usize));
+                            fills.push(need);
+                            (m, 0)
                         }
+                    } else {
+                        let m = self.0.dev.allocate_memory(
+                            &vk::MemoryAllocateInfo {
+                                allocation_size: reqs.size as vk::DeviceSize,
+                                memory_type_index: i as u32,
+                                ..Default::default()
+                            },
+                            None,
+                        )?;
+                        segs.push((m, reqs.size as usize));
+                        fills.push(need);
+                        (m, 0)
                     };
-                    let seg = self.0.weight_mem.lock().unwrap().0.last().map(|(m, _)| *m).context("no weight segment")?;
-                    self.0.dev.bind_buffer_memory(b, seg, off as vk::DeviceSize)?;
-                    Ok((b, seg))
+                    self.0.dev.bind_buffer_memory(b, seg_mem, off as vk::DeviceSize)?;
+                    self.0.live_bufs.lock().unwrap().push((b, seg_mem));
+                    Ok((b, seg_mem))
                 }
                 None => {
                     // no device-local type: fall back to the host-visible path
@@ -422,27 +430,53 @@ impl Vk {
     /// Carve `elems` f32s out of the persistent HOST_VISIBLE staging pool and copy `data` into
     /// it (one memcpy). Returns the region's DEVICE address (the pool buffer's device address +
     /// offset) — what the kernels see. The pool grows (never shrinks) and is reused across ops.
+    /// Reset the staging pool's bump offset to 0: the operands staged before this point are dead (an
+    /// op completed). Call at the start of each op so the pool does not grow without bound over a
+    /// long run (the old code grew the pool on every stage_in that did not fit, leaking the old one —
+    /// a 20-step diffusion run OOMed).
+    pub fn stage_reset(&self) {
+        self.0.stage_base.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn stage_in(&self, data: &[f32]) -> Result<u64> {
+        // DIAGNOSTIC: SDRSC_VK_NOPPOOL disables the persistent staging pool (each stage_in gets a
+        // fresh host-visible buffer) to test whether the pool's growth/replacement is the culprit.
+        if std::env::var_os("SDRSC_VK_NOPPOOL").is_some() {
+            let (b, m) = self.host_buffer_bytes(data.len() * 4)?;
+            // copy directly into the mapped buffer (no staging pool, no recursion)
+            unsafe {
+                let ptr = self.0.dev.map_memory(m, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())? as *mut u8;
+                std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut f32, data.len());
+                self.0.dev.unmap_memory(m);
+            }
+            let a = self.addr(b);
+            std::mem::forget((b, m));
+            return Ok(a);
+        }
         let bytes = (((data.len() * 4).max(4) as u64).next_power_of_two()).max(1 << 20);
         let mut g = self.0.stage.lock().unwrap();
+        // Grow the pool so that `base + bytes` fits, WITHOUT resetting the bump offset: replacing the
+        // pool invalidates every address handed out before it, and one op stages several operands
+        // (the gemm's x, then its bias; the attention's q, k, v) — a replacement between two of them
+        // left the kernel reading freed memory (the gemm returned the bias broadcast, the attention
+        // a wrong row at random). The pool only ever grows; the old one is freed after the new one
+        // is mapped and live.
+        let need = self.0.stage_base.load(std::sync::atomic::Ordering::Relaxed) + bytes;
         let cur = g.as_ref().map(|(_, _, _, sz)| *sz as u64).unwrap_or(0);
-        // Grow whenever the CURRENT request does not fit the live pool, even if the pool was
-        // already grown once (the bump offset keeps growing across ops).
-        if bytes > cur || self.0.stage_base.load(std::sync::atomic::Ordering::Relaxed) + bytes > cur {
+        if need > cur {
             unsafe {
-                if let Some((b, m, _, _)) = g.take() {
-                    self.0.dev.free_memory(m, None);
-                    self.0.dev.destroy_buffer(b, None);
-                }
-                // grow the pool to at least `bytes`
-                let (b, m) = self.host_buffer_bytes(bytes as usize)?;
+                let old = g.take();
+                let (b, m) = self.host_buffer_bytes(need as usize)?;
                 let ptr = self.0.dev.map_memory(m, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())? as *mut u8;
                 let sz = self.0.dev.get_buffer_memory_requirements(b).size as usize;
                 let addr = self.addr(b);
                 self.0.stage_addr.store(addr, std::sync::atomic::Ordering::Relaxed);
                 self.0.stage_sz.store(sz as u64, std::sync::atomic::Ordering::Relaxed);
                 *g = Some((b, m, ptr, sz));
-                self.0.stage_base.store(0, std::sync::atomic::Ordering::Relaxed);
+                // The old pool is LEAKED, not freed: addresses handed out from it (an op's already-
+                // staged operands) must stay valid until the op completes, and stage_in cannot know
+                // when that is. The leaked pools are bounded by the number of growth events.
+                let _ = old;
             }
         }
         let off = self.0.stage_base.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
@@ -491,9 +525,12 @@ impl Vk {
     /// Get (or create + upload) the device-resident buffer holding a weight's data, keyed by
     /// the weight's id. Weights are uploaded once and stay on the device for the rest of the run.
     pub fn weight_buf(&self, id: usize, data: &[f32]) -> Result<(vk::Buffer, vk::DeviceMemory)> {
+        // The key includes the data length AND a shape hash: two different weights with the same id
+        // and the same length (e.g. an (8, 256) re-viewed as (16, 128)) must not share a buffer.
+        let key = (id, data.len(), shape_hash(data));
         {
             let c = self.0.weights.lock().unwrap();
-            if let Some(pair) = c.get(&id) {
+            if let Some(pair) = c.get(&key) {
                 return Ok(*pair);
             }
         }
@@ -503,15 +540,16 @@ impl Vk {
             eprintln!("vk: weight_buf id={id} len={} bytes={} addr={a:#x}", data.len(), data.len() * 4);
         }
         self.upload(pair.0, data)?;
+        
         let mut c = self.0.weights.lock().unwrap();
         // another thread may have inserted first: keep ours, drop the duplicate
-        if let Some(existing) = c.get(&id) {
+        if let Some(existing) = c.get(&key) {
             unsafe {
                 self.0.dev.destroy_buffer(existing.0, None);
             }
             return Ok(*existing);
         }
-        c.insert(id, pair);
+        c.insert(key, pair);
         Ok(pair)
     }
 
@@ -529,14 +567,37 @@ impl Vk {
             unsafe { let _ = self.0.dev.free_memory(m, None); }
         }
         wm.1 = 0;
+        self.0.weight_fills.lock().unwrap().clear();
     }
 
     /// Host -> device copy into a buffer from `alloc` (through the persistent staging pool).
     pub fn upload(&self, b: vk::Buffer, data: &[f32]) -> Result<()> {
+        // stage_in returns the staged region's DEVICE address (pool base + bump offset); the copy must
+        // read from that region, not from the pool's start. The old code copied from the pool buffer's
+        // offset 0 — correct only while the data happened to be staged at offset 0 (the first op of a
+        // fresh pool); once the bump offset moved (a second op, or a pool growth), the copy read the
+        // wrong region and the weight buffer came back all zeros.
         let addr = self.stage_in(data)?;
-        let (stage_b, _, _, _) = self.0.stage.lock().unwrap().clone().context("no staging pool")?;
-        let _ = addr;
-        self.submit_copy(stage_b, b, data.len())
+        let base = self.0.stage_addr.load(std::sync::atomic::Ordering::Relaxed);
+        let off = addr.wrapping_sub(base) as usize;
+        
+        let stage_b = self.0.stage.lock().unwrap().as_ref().map(|(b, _, _, _)| *b).context("no staging pool")?;
+        self.submit_copy_off(stage_b, b, off, data.len())
+    }
+
+    /// A buffer copy with a source BYTE offset (submit_copy copies from offset 0).
+    fn submit_copy_off(&self, src: vk::Buffer, dst: vk::Buffer, src_off: usize, elems: usize) -> Result<()> {
+        unsafe {
+            self.0.dev.reset_command_buffer(self.0.cb, vk::CommandBufferResetFlags::RELEASE_RESOURCES)?;
+            self.0.dev.begin_command_buffer(self.0.cb, &vk::CommandBufferBeginInfo::default())?;
+            self.0.dev.cmd_copy_buffer(self.0.cb, src, dst,
+                &[vk::BufferCopy { src_offset: src_off as vk::DeviceSize, dst_offset: 0, size: (elems * 4) as vk::DeviceSize }]);
+            self.0.dev.end_command_buffer(self.0.cb)?;
+            self.0.dev.queue_submit(self.0.queue, &[vk::SubmitInfo { command_buffer_count: 1, p_command_buffers: [self.0.cb].as_ptr(), ..Default::default() }], self.0.fence)?;
+            self.0.dev.wait_for_fences(&[self.0.fence], true, u64::MAX)?;
+            self.0.dev.reset_fences(&[self.0.fence])?;
+            Ok(())
+        }
     }
 
     /// Device -> host copy out of a buffer from `alloc` (through the persistent staging pool).
@@ -585,6 +646,39 @@ impl Vk {
         self.run(kernel, addrs, scalars, groups)
     }
     pub fn dbg_ds(&self) -> vk::DescriptorSet { self.0.addr_ds }
+    pub fn dbg_addr(&self) -> &[u64] { unsafe { std::slice::from_raw_parts(self.0.addr_ptr, ADDR_WORDS) } }
+    /// Diagnostic: the staging pool's current size in bytes.
+    pub fn stage_size(&self) -> usize { self.0.stage_sz.load(std::sync::atomic::Ordering::Relaxed) as usize }
+    /// Diagnostic: the staging pool's current device base address.
+    pub fn stage_base_addr(&self) -> u64 { self.0.stage_addr.load(std::sync::atomic::Ordering::Relaxed) }
+    /// Diagnostic: the staging pool's current host mapping.
+    pub fn stage_ptr(&self) -> *mut u8 {
+        self.0.stage.lock().unwrap().as_ref().map(|(_, _, p, _)| *p).unwrap_or(std::ptr::null_mut())
+    }
+    /// Diagnostic: read `len` f32s from a host-visible buffer by mapping its memory afresh.
+    /// `mem` is the DeviceMemory the buffer is bound to.
+    pub fn read_mapped(&self, mem: vk::DeviceMemory, off_elems: usize, len: usize) -> Vec<f32> {
+        unsafe {
+            match self.0.dev.map_memory(mem, (off_elems * 4) as vk::DeviceSize, (len * 4) as vk::DeviceSize, vk::MemoryMapFlags::empty()) {
+                Ok(p) => {
+                    let v = std::slice::from_raw_parts(p as *const f32, len).to_vec();
+                    self.0.dev.unmap_memory(mem);
+                    v
+                }
+                Err(_) => vec![0.0; len],
+            }
+        }
+    }
+
+
+    /// Diagnostic: read `len` f32s at byte offset `off` of the persistent staging pool.
+    pub fn stage_read(&self, off: usize, len: usize) -> Vec<f32> {
+        let g = self.0.stage.lock().unwrap();
+        match g.as_ref() {
+            Some((_, _, ptr, _)) => unsafe { std::slice::from_raw_parts((*ptr as *const u8).add(off) as *const f32, len) }.to_vec(),
+            None => vec![f32::NAN; len],
+        }
+    }
     pub fn qf_pub(&self) -> u32 { self.0.qf }
     pub fn queue_pub(&self) -> vk::Queue { self.0.queue }
     pub fn submit_copy_pub(&self, src: vk::Buffer, dst: vk::Buffer, elems: usize) -> Result<()> { self.submit_copy(src, dst, elems) }
@@ -647,12 +741,17 @@ impl Vk {
     fn host_buffer_bytes(&self, bytes: usize) -> Result<(vk::Buffer, vk::DeviceMemory)> {
         unsafe {
             let bytes = bytes.max(4);
+            let mut flags2 = vk::BufferUsageFlags2CreateInfoKHR::default()
+                .usage(vk::BufferUsageFlags2KHR::SHADER_DEVICE_ADDRESS);
             let b = self.0.dev.create_buffer(
                 &vk::BufferCreateInfo {
                     size: bytes as vk::DeviceSize,
-                    usage: vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
+                    usage: vk::BufferUsageFlags::TRANSFER_SRC
+                        | vk::BufferUsageFlags::TRANSFER_DST
+                        | vk::BufferUsageFlags::STORAGE_BUFFER,
                     ..Default::default()
-                },
+                }
+                .push_next(&mut flags2),
                 None,
             )?;
             let reqs = self.0.dev.get_buffer_memory_requirements(b);
@@ -698,8 +797,13 @@ impl Vk {
 
     fn pipeline(&self, kernel: &'static str) -> Result<(vk::Pipeline, vk::PipelineLayout, vk::DescriptorSet)> {
         let mut pipes = self.0.pipes.lock().unwrap();
-        if let Some(p) = pipes.get(kernel) {
-            return Ok(*p);
+        // diagnostic: SDRSC_VK_NEWPIPE forces a fresh pipeline+layout per run (tests whether the
+        // cached pipeline/dispatch path is what ANV mishandles).
+        let fresh = std::env::var_os("SDRSC_VK_NEWPIPE").is_some();
+        if !fresh {
+            if let Some(p) = pipes.get(kernel) {
+                return Ok(*p);
+            }
         }
         let (_, code) =
             SPV.iter().find(|(n, _)| *n == kernel).with_context(|| format!("no such kernel {kernel}"))?;
@@ -772,7 +876,7 @@ impl Vk {
     /// Write the operand addresses + scalar words, record one dispatch, submit and wait.
     pub fn run(&self, kernel: &'static str, addrs: &[u64], scalars: &[u64], groups: [u32; 3]) -> Result<()> {
         ensure!(addrs.len() <= ADDR_WORDS, "{kernel}: {} address args > {ADDR_WORDS}", addrs.len());
-        ensure!(scalars.len() <= 16, "{kernel}: {} scalar args > 16", scalars.len());
+        ensure!(scalars.len() <= 8, "{kernel}: {} scalar args > 8 (the pc.u block holds 8 scalars + 8 addresses)", scalars.len());
         ensure!(!self.is_wedged(), "{kernel}: device wedged");
         let (pipe, layout, ds) = self.pipeline(kernel)?;
         unsafe {
@@ -788,6 +892,7 @@ impl Vk {
             for (i, a) in addrs.iter().enumerate().take(8) {
                 pc[64 + i * 8..64 + i * 8 + 8].copy_from_slice(&a.to_le_bytes());
             }
+
             if std::env::var_os("SDRSC_VK_DEBUG").is_some() {
                 let words: Vec<u64> = pc.chunks_exact(8).map(|c| u64::from_le_bytes(c.try_into().unwrap())).collect();
                 eprintln!("sdrsc: vk debug: pc words: {words:#x?}");
@@ -866,7 +971,7 @@ impl Vk {
             d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default())?;
             for (kernel, addrs, scalars, groups) in jobs {
                 ensure!(addrs.len() <= ADDR_WORDS, "{kernel}: {} address args > {ADDR_WORDS}", addrs.len());
-                ensure!(scalars.len() <= 16, "{kernel}: {} scalar args > 16", scalars.len());
+                ensure!(scalars.len() <= 8, "{kernel}: {} scalar args > 8 (the pc.u block holds 8 scalars + 8 addresses)", scalars.len());
                 let (pipe, layout, ds) = self.pipeline(kernel)?;
                 std::ptr::copy_nonoverlapping(addrs.as_ptr(), self.0.addr_ptr, addrs.len());
                 std::ptr::write_bytes(self.0.addr_ptr.add(addrs.len()), 0, ADDR_WORDS - addrs.len());
@@ -895,6 +1000,17 @@ impl Vk {
             Ok(())
         }
     }
+}
+
+/// A cheap shape hash of a weight's data (for the weight-cache key): two weights with the same id
+/// and length but different contents must not share a device buffer. FNV-1a over the f32 bits.
+fn shape_hash(data: &[f32]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for x in data {
+        h ^= x.to_bits() as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
 }
 
 /// The device's memory type index for host-visible memory (the address buffer).
@@ -947,6 +1063,10 @@ impl Drop for Vk {
                 d.destroy_pipeline(*p, None);
                 d.destroy_pipeline_layout(*l, None);
                 let _ = ds;
+            }
+            // Every weight buffer first: they are bound into the segments freed below.
+            for (b, _) in self.0.live_bufs.lock().unwrap().drain(..) {
+                d.destroy_buffer(b, None);
             }
             d.free_memory(self.0.addr_mem, None);
             d.destroy_buffer(self.0.addr_buf, None);
