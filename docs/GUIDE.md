@@ -77,7 +77,7 @@ naming, no conversion needed).
 | `--backend` | `l0` | `l0` \| `vulkan` \| `cuda` \| `hip` \| `cpu` |
 | `--batch` | `1` | images per run; seeds advance by 1 per image |
 | `--init-image` / `--strength` | — | *reserved for the upcoming img2img path* (flags accepted, not yet used) |
-| `--save-latents` | — | *reserved* (see above) |
+| `--save-latents` | — | keep the final sampled latents here as raw f32 LE (debug) |
 | `--verbose` | off | per-step progress lines |
 
 ### Examples
@@ -142,6 +142,18 @@ that case (see README, *Known limitation*).
 | kernel toolchain (rebuild only) | `glslc` + `spirv-val` (Vulkan SDK / Mesa) — `tools/gen_vulkan.sh` |
 
 No device-specific precompilation: SPIR-V runs on any Vulkan 1.3 device.
+
+**NVIDIA caveat (driver 595.x, measured 2026-12-31 on an RTX 3090):** every generation larger
+than ~64px dies with kernel Xid 109 `CTX SWITCH TIMEOUT` — the NVRM kills the Vulkan context
+because it never yields to the X server's. The engine's wedged → CPU fallback keeps the run
+*correct* (the image matches the CPU reference within 1/255), but the GPU work is thrown away, so
+on an NVIDIA box use `--backend cuda` for speed. The wedge is in the driver's context-switch
+policy under this backend's buffer cadence, not in the submit pattern (a byte-identical standalone
+submit loop is clean); it reproduces on every run and no host-side knob (fence vs null-fence,
+spin-wait, priming) changes it. The one real fix it forced: `Weight::zeros` used to hand out
+`id: 0`, and the Vulkan engine caches device-resident weights by id — every id-0 weight of the
+same shape shared (and clobbered) one device buffer. Weights now get unique ids like every other
+loader path; that fixed the 64px path completely.
 
 ### 3.3 `cuda` — NVIDIA (sm_70 and newer)
 
@@ -301,6 +313,11 @@ recompile.
 - **L0 convention**: shared-USM buffers, one immediate command list +
   `HostSynchronize` per op; the host writes inputs directly and the kernel reads
   the same pointer.
+- **CUDA `attn` kernel**: one block per (query position, head), the QK scores computed
+  ONCE into `nk` floats of dynamic shared memory and softmaxed there (the old kernel
+  recomputed every score three times and looped the heads inside one block —
+  29.5 s of the 85 s generate; the rewrite brings attention to 2.7 s, measured
+  512px/4 steps on an RTX 3090).
 - Embedding tables are stored `(dim, vocab)` and must **not** be transposed —
   that was the source of the multi-hour hangs.
 - Tests: `cargo test` (BPE tokenizer: merge order, word-end ids, tokenization of

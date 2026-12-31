@@ -16,13 +16,15 @@ use indicatif::{ProgressBar, ProgressStyle};
 pub struct Generator {
     unet: Unet,
     vae: VaeDecoder,
+    /// `--save-latents`: keep the final sampled latents here (raw f32 LE).
+    latents_path: Option<std::path::PathBuf>,
 }
 
 impl Generator {
     pub fn new(file: &crate::model_io::ModelFile, ctx: &RunContext) -> Result<Self> {
         let unet = Unet::load(file, ctx)?;
         let vae = VaeDecoder::load(file)?;
-        Ok(Generator { unet, vae })
+        Ok(Generator { unet, vae, latents_path: ctx.opt.save_latents.clone() })
     }
 
     /// Apply LoRA-merged weights (from `lora::merge_loras`) to the UNet, in place.
@@ -199,10 +201,17 @@ impl Generator {
             eprintln!("sdrsc: final latent rms={:.4}", (s / n as f32).sqrt());
         }
 
-        if let Ok(p) = std::env::var("SDRSC_DUMP_LATENT") {
+        // --save-latents (Args) and SDRSC_DUMP_LATENT (env) both keep the final sampled latents
+        // as raw f32 LE (the GGUF-less debug dump); the CLI flag was parsed but never wired up.
+        let latent_path = self
+            .latents_path
+            .as_ref()
+            .map(|p| p.clone())
+            .or_else(|| std::env::var("SDRSC_DUMP_LATENT").ok().map(std::path::PathBuf::from));
+        if let Some(p) = latent_path {
             let bytes: Vec<u8> = x.data.iter().flat_map(|v| v.to_le_bytes()).collect();
-            let _ = std::fs::write(p.clone(), bytes);
-            eprintln!("sdrsc: dumped final latent ({}) to {}", x.data.len(), p);
+            let _ = std::fs::write(&p, bytes);
+            eprintln!("sdrsc: dumped final latent ({} floats) to {}", x.data.len(), p.display());
         }
 
         // ---- VAE decode (SD VAE: z / scaling_factor; the decoder's tanh output in [-1,1]) ----

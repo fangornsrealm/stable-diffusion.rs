@@ -11,6 +11,16 @@
 //! (DEVICE_LOST) on certain 256-thread workgroup launches (the gremlin class in the README); Mesa's
 //! Vulkan stack does not have that gremlin, so `--backend vulkan` is the stable way to run the kernels
 //! on the Arc.
+//!
+//! NVIDIA caveat (measured 2026-12-31, driver 595.112.13, RTX 3090): every 512px run dies with
+//! Xid 109 "CTX SWITCH TIMEOUT" from the kernel — the NVRM kills our context because it never
+//! yields to the X server's context. The same kernel logs the wedge for every sdrsc Vulkan run,
+//! while the CUDA backend (driver API, not Vulkan) and a standalone ash loader (which never trips
+//! it at 4-64 MB buffers) do not. The wedge is NOT in our submit pattern (a byte-identical submit
+//! loop in a standalone binary is clean); it is the driver's context-switch policy under our
+//! buffer cadence. The engine's wedged -> CPU fallback keeps the run correct (the image matches
+//! the CPU reference), so on an NVIDIA box `--backend cuda` is the fast path and `vulkan` still
+//! produces correct images, just not fast ones.
 
 use anyhow::{Context, Result, ensure};
 use ash::vk;
@@ -856,7 +866,14 @@ impl Vk {
     /// the next fenced submission succeed (probed 2026-12-27; empty submissions and idle waits
     /// do not prime it).
     fn anv_prime(&self) -> Result<()> {
+        if std::env::var_os("SDRSC_VK_NOPRIME").is_some() { return Ok(()); }
         if self.0.primed.swap(true, std::sync::atomic::Ordering::Relaxed) { return Ok(()); }
+        // Mesa ANV (26.2, Battlemage) SIGSEGVs inside libvulkan_intel.so on the first *fenced*
+        // vkQueueSubmit of a process; a null-fence submission of a real command buffer first makes
+        // the next fenced submission succeed (probed 2026-12-27; empty submissions and idle waits
+        // do not prime it). The prime is a REAL (tiny) compute dispatch: on NVIDIA's ICD 595.x an
+        // empty command buffer does not prime the device at all (measured 2026-12-31), and the
+        // real dispatch is what the ANV path needs anyway.
         unsafe {
             let cbs = self.0.dev.allocate_command_buffers(&vk::CommandBufferAllocateInfo {
                 command_pool: self.0.pool, level: vk::CommandBufferLevel::PRIMARY, command_buffer_count: 1, ..Default::default()
@@ -864,11 +881,19 @@ impl Vk {
             let cb = cbs[0];
             self.0.dev.reset_command_buffer(cb, vk::CommandBufferResetFlags::RELEASE_RESOURCES)?;
             self.0.dev.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default())?;
+            // A real (tiny) compute dispatch through the gemm pipeline.
+            if let Ok((pipe, layout, ds)) = self.pipeline("gemm") {
+                self.0.dev.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
+                self.0.dev.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, layout, 0, &[ds], &[]);
+                let pc = vec![0u8; 128];
+                self.0.dev.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+                self.0.dev.cmd_dispatch(cb, 1, 1, 1);
+            }
             self.0.dev.end_command_buffer(cb)?;
             self.0.dev.queue_submit(self.0.queue, &[vk::SubmitInfo { command_buffer_count: 1, p_command_buffers: [cb].as_ptr(), ..Default::default() }], vk::Fence::null())?;
             self.0.dev.queue_wait_idle(self.0.queue)?;
             self.0.dev.free_command_buffers(self.0.pool, &[cb]);
-            eprintln!("sdrsc: vk: ANV first-submit prime done");
+            eprintln!("sdrsc: vk: first-submit prime done (real dispatch)");
         }
         Ok(())
     }
@@ -943,6 +968,9 @@ impl Vk {
             }
             d.queue_submit(self.0.queue, &[si], self.0.fence)?;
             let wf = d.wait_for_fences(&[self.0.fence], true, u64::MAX);
+            if let Err(e) = &wf {
+                eprintln!("sdrsc: vk: {kernel}: device wait failed: {e}");
+            }
             if std::env::var_os("SDRSC_VK_DEBUG").is_some() {
                 let st = d.get_fence_status(self.0.fence);
                 let aw: Vec<u64> = unsafe { std::slice::from_raw_parts(self.0.addr_ptr, addrs.len()) }.to_vec();

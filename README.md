@@ -123,6 +123,15 @@ the run, so the pipeline always completes. On a loader/driver pair without this 
 `l0` backend runs the kernels on the Arc; the `vulkan` backend (Mesa) does not have the gremlin
 and is the stable Arc path on this machine.
 
+## Known limitation: NVIDIA's Vulkan ICD wedges at >64px (Xid 109)
+
+On an NVIDIA box (driver 595.112.13, RTX 3090, measured 2026-12-31) every `vulkan` run larger
+than ~64px is killed by the kernel with Xid 109 `CTX SWITCH TIMEOUT` — the NVRM reaps the Vulkan
+context because it never yields to the X server's. The engine's wedged → CPU fallback keeps the
+run *correct* (the image matches the CPU reference), but the GPU work is lost, so use
+`--backend cuda` on NVIDIA: it is both correct and fast (the CUDA driver API does not have this
+problem). See `docs/GUIDE.md` §3.2 for the measurements.
+
 ## WebUI (classic A1111-style theme)
 
 ```
@@ -141,8 +150,8 @@ the server is axum in `src/webui.rs`.
 
 Done: txt2img on all five backends (GGUF + safetensors), SD1/SD2/Turbo + dual-encoder models, batching, CFG,
 the WebUI with queue, and the per-backend op checks in `examples/`.
-Not wired up yet: `--init-image`/`--strength` (img2img) and `--save-latents` are accepted CLI
-flags for the planned img2img path.
+Not wired up yet: `--init-image`/`--strength` (img2img) is an accepted CLI flag for the planned
+img2img path. `--save-latents` keeps the final sampled latents (raw f32 LE) for debugging.
 
 ## Credits & license
 

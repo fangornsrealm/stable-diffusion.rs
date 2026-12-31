@@ -171,6 +171,11 @@ pub fn pick_winner(probes: &[Probe]) -> String {
 }
 
 /// Record a wedged backend so the next `auto` run skips it. Called from the engine fallback path.
+///
+/// NOTE: a backend that wedges on EVERY run (NVIDIA's Vulkan ICD, Xid 109 — see README) is still
+/// blacklisted, because `auto` would otherwise re-probe it on every run and burn minutes on a
+/// device that cannot work. The user can always force it with `--backend vulkan`; the wedge then
+/// falls back to CPU mid-run and the image is still correct.
 pub fn blacklist(name: &str) {
     if name.is_empty() || name == "cpu" || !ALL.contains(&name) {
         return;

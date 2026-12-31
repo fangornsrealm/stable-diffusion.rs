@@ -116,7 +116,13 @@ extern "C" __global__ void norm_rows(const float* __restrict x, float* __restric
 // number of times — a divergent barrier is UB and produced the illegal-address wedges and dropped
 // columns this replaced (the old `jj = tid / GEMM_R` mapping only covered GEMM_C*GEMM_R of the
 // 256 threads whenever n > GEMM_C, silently zeroing columns lane..n).
-#define GEMM_CPG 320u
+// The per-thread accumulator array: GEMM_CPG floats per thread, GEMM_R rows per block, so a
+// block covers n <= GEMM_CPG * GEMM_TPR columns (GEMM_TPR = 256/GEMM_R = 32 threads per row).
+// The widest n of any real layer is 4*dim (SD1.x/SDXL ff layers: 4*1280 = 5120), which needs
+// GEMM_CPG >= 5120/32 = 160. The old 320 floats/thread (1280 bytes of registers) spilled to
+// local memory and cost ~40% of the gemm time; 160 covers every real layer and the host routes
+// anything wider to the CPU engine (CUDA_GEMM_MAX_N in ops.rs).
+#define GEMM_CPG 160u
 #define GEMM_R 8u
 #define GEMM_TPR (256u / GEMM_R)   // threads per row-group
 #define GEMM_KC 64u                // K-tile width (the shared-memory stage)
@@ -179,9 +185,13 @@ extern "C" __global__ void gemm(const float* __restrict x, const float* __restri
 }
 
 // ---------------------------------------------------------------- attention ----------------
-// QK^T -> softmax -> V, non-causal, GQA mapping h -> h * nh_k / nh_q. One block per query position;
-// the query heads are looped, the softmax runs the same three passes as sd.cl's `attn` (scores are
-// recomputed per pass — the memory pattern beats caching nk scores for these shapes).
+// QK^T -> softmax -> V, non-causal, GQA mapping h -> h * nh_k / nh_q.
+//
+// The original kernel looped the query HEADS inside one block per query position and recomputed
+// every QK score THREE times (max pass, exp-sum pass, weighted-V pass). The new kernel computes
+// each score once into shared memory (nk floats), softmaxes there, and accumulates the weighted V
+// sum — the same numerics (same reductions, same expf, same per-element accumulation order), but
+// a third of the QK work and a block per (query position, head).
 extern "C" __global__ void attn(const float* __restrict q, const float* __restrict k,
                                 const float* __restrict v, float* __restrict out,
                                 unsigned long long nh_q, unsigned long long nh_k,
@@ -190,42 +200,38 @@ extern "C" __global__ void attn(const float* __restrict q, const float* __restri
   // token-major: q/out (nq, nh_q, hd), k/v (nk, nh_k, hd)
   const float scl = __uint_as_float((unsigned)scale_bits);
   const uint t = blockIdx.x;             // query position
-  if (t >= nq) return;
+  const uint h = blockIdx.y;             // query head
+  if (t >= nq || h >= nh_q) return;
   const uint tid = threadIdx.x;
-  const float ninf = -__int_as_float(0x7f800000);
-  for (uint h = 0; h < nh_q; h++) {
-    const uint kvh = h * nh_k / nh_q;
-    const size_t qoff = ((size_t)t * nh_q + h) * hd;
-    // pass 1: max
-    float m = ninf;
-    for (uint p = tid; p < nk; p += blockDim.x) {
-      float s = 0.0f;
-      const float* __restrict krow = k + ((size_t)p * nh_k + kvh) * hd;
-      for (uint d = 0; d < hd; d++) s += q[qoff + d] * krow[d];
-      m = fmaxf(m, s * scl);
+  const uint kvh = h * nh_k / nh_q;
+  const size_t qoff = ((size_t)t * nh_q + h) * hd;
+
+  // scores once, in shared memory (the host dispatches nk*4 bytes of dynamic shared memory)
+  extern __shared__ float sc[];
+  for (uint p = tid; p < nk; p += blockDim.x) {
+    const float* __restrict krow = k + ((size_t)p * nh_k + kvh) * hd;
+    float s = 0.0f;
+    for (uint d = 0; d < hd; d++) s += q[qoff + d] * krow[d];
+    sc[p] = s * scl;
+  }
+  __syncthreads();
+
+  // block max, then block sum of exp (the same reductions the old kernel ran, on the cached scores)
+  float m = -__int_as_float(0x7f800000);
+  for (uint p = tid; p < nk; p += blockDim.x) m = fmaxf(m, sc[p]);
+  m = block_max_(m);
+  float l = 0.0f;
+  for (uint p = tid; p < nk; p += blockDim.x) l += expf(sc[p] - m);
+  l = block_sum_(l);
+  const float rl = 1.0f / l;
+
+  // out[d] = sum_p w[p] * v[p][d]: one thread per output dim, walking all p (weights from shared)
+  for (uint d = tid; d < hd; d += blockDim.x) {
+    float acc = 0.0f;
+    for (uint p = 0; p < nk; p++) {
+      const float* __restrict vrow = v + ((size_t)p * nh_k + kvh) * hd;
+      acc += expf(sc[p] - m) * rl * vrow[d];
     }
-    m = block_max_(m);
-    // pass 2: exp-sum
-    float l = 0.0f;
-    for (uint p = tid; p < nk; p += blockDim.x) {
-      float s = 0.0f;
-      const float* __restrict krow = k + ((size_t)p * nh_k + kvh) * hd;
-      for (uint d = 0; d < hd; d++) s += q[qoff + d] * krow[d];
-      l += expf(s * scl - m);
-    }
-    l = block_sum_(l);
-    const float rl = 1.0f / l;
-    // pass 3: weighted V accumulate, dims strided over the block
-    for (uint d = tid; d < hd; d += blockDim.x) {
-      float acc = 0.0f;
-      for (uint p = 0; p < nk; p++) {
-        const float* __restrict krow = k + ((size_t)p * nh_k + kvh) * hd;
-        float s = 0.0f;
-        for (uint dd = 0; dd < hd; dd++) s += q[qoff + dd] * krow[dd];
-        const float* __restrict vrow = v + ((size_t)p * nh_k + kvh) * hd;
-        acc += expf(s * scl - m) * rl * vrow[d];
-      }
-      out[((size_t)t * nh_q + h) * hd + d] = acc;
-    }
+    out[((size_t)t * nh_q + h) * hd + d] = acc;
   }
 }

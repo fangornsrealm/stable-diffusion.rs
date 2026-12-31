@@ -83,7 +83,7 @@ pub struct Weight {
 
 impl Weight {
     pub fn zeros(rows: usize, cols: usize) -> Self {
-        Weight { rows, cols, data: vec![0.0; rows * cols], id: 0 }
+        Weight { rows, cols, data: vec![0.0; rows * cols], id: crate::model_io::next_weight_id() }
     }
 }
 
@@ -501,7 +501,6 @@ impl CudaEngine {
         e.0 += 1;
         e.1 += d;
     }
-    #[allow(dead_code)]
     fn dump_timing(&self) {
         let t = self.timing.lock().unwrap();
         let mut v: Vec<_> = t.iter().map(|(k, (n, d))| (*k, *n, d.as_secs_f64())).collect();
@@ -585,7 +584,7 @@ impl CudaEngine {
         if std::env::var_os("SDRSC_CUDA_TRACE").is_some() {
             eprintln!("sdrsc: cuda trace {name} @ {trace}: grid={groups} ins={:?}", ins.iter().map(|d| d.len()).collect::<Vec<_>>());
         }
-        match self.cu.run1(name, ins, scalars, out_len, groups, 256) {
+        match self.cu.run1(name, ins, scalars, out_len, (groups, 1), 256) {
             Ok(out) => out,
             Err(e) => {
                 if std::env::var_os("SDRSC_CUDA_DEBUG").is_some() {
@@ -595,6 +594,12 @@ impl CudaEngine {
                 Vec::new()
             }
         }
+    }
+}
+
+impl Drop for CudaEngine {
+    fn drop(&mut self) {
+        self.dump_timing();
     }
 }
 
@@ -642,9 +647,17 @@ impl Engine for CudaEngine {
                 file!(), line!(), m, x.dims[x.dims.len() - 1], n, w.id, w.data.len(), ceil_div(m, 8));
         }
         let verify = std::env::var_os("SDRSC_CUDA_VERIFY").is_some();
+        // The kernel's per-thread accumulator array holds GEMM_CPG columns per lane, so a block
+        // covers n <= GEMM_CPG * GEMM_TPR columns (GEMM_TPR = 32). Wider layers would silently
+        // drop columns (the kernel's `if (j >= n) break` only clamps the WRITE, the accumulator
+        // array is the limit) — route them to the CPU engine instead.
+        const CUDA_GEMM_MAX_N: usize = 160 * 32; // GEMM_CPG * GEMM_TPR (src/cuda/kernels.cu)
+        if n > CUDA_GEMM_MAX_N {
+            return CpuEngine.gemm(x, w, bias, out);
+        }
         let res = match self.cu.run1_with_bufs(trace!("gemm"), "gemm", &args,
                                            &[m as u64, n as u64, x.dims[x.dims.len() - 1] as u64, w.cols as u64, has_bias, out.data.len() as u64],
-                                           out.data.len(), ceil_div(m, 8) as u32, 256) {
+                                           out.data.len(), (ceil_div(m, 8) as u32, 1), 256, 0) {
             Ok(r) => r,
             Err(e) => {
                 if std::env::var_os("SDRSC_CUDA_DEBUG").is_some() {
@@ -743,9 +756,15 @@ impl Engine for CudaEngine {
         let (nk, nhk) = (k.dims[1], k.dims[2]);
         let scale = 1.0 / (hd as f32).sqrt();
         let t0 = std::time::Instant::now();
-        let res = self.run1(trace!("attn"), "attn", &[&q.data, &k.data, &v.data],
+        // The kernel scores each (query, head) pair once into nk floats of dynamic shared memory
+        // (see kernels.cu's attn): the grid is (nq, nh_q) and the shared size nk*4 bytes.
+        let shared = (nk as u64 * 4).min(96 * 1024) as u32;
+        let res = self.cu.run1_with_bufs(trace!("attn"), "attn",
+                            &[crate::cuda::Arg::Host(&q.data), crate::cuda::Arg::Host(&k.data), crate::cuda::Arg::Host(&v.data)],
                             &[nhq as u64, nhk as u64, nq as u64, nk as u64, hd as u64, scale.to_bits() as u64],
-                            out.data.len(), (b * nq) as u32);
+                            out.data.len(), ((b * nq) as u32, nhq as u32), 256, shared)
+                        .map_err(|e| { self.set_wedged(); e })
+                        .unwrap_or_else(|e| { eprintln!("sdrsc: cuda attn failed: {e}"); Vec::new() });
         self.timed("attn", t0.elapsed());
         if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.attention(q, k, v, out); }
     }

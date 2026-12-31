@@ -231,8 +231,9 @@ impl Cuda {
         args: &[Arg<'_>],
         scalars: &[u64],
         out_len: usize,
-        grid: u32,
+        grid: (u32, u32),
         block: u32,
+        shared_mem_bytes: u32,
     ) -> Result<Vec<f32>> {
         ensure!(!self.is_wedged(), "{kernel}: device wedged");
         ensure!(out_len > 0, "{kernel}: empty output");
@@ -263,9 +264,9 @@ impl Cuda {
             b.arg(&*s);
         }
         let cfg = LaunchConfig {
-            grid_dim: (grid.max(1), 1, 1),
+            grid_dim: (grid.0.max(1), grid.1.max(1), 1),
             block_dim: (block.max(32), 1, 1),
-            shared_mem_bytes: 0,
+            shared_mem_bytes: shared_mem_bytes.max(0),
         };
         // SAFETY: the argument list matches kernels.cu's signatures; every buffer is alive across the launch.
         let launch = unsafe { b.launch(cfg) };
@@ -292,12 +293,12 @@ impl Cuda {
         ins: &[&[f32]],
         scalars: &[u64],
         out_len: usize,
-        grid: u32,
+        grid: (u32, u32),
         block: u32,
     ) -> Result<Vec<f32>> {
         if std::env::var_os("SDRSC_CUDA_DEBUG").is_some() {
             let ins_lens: Vec<usize> = ins.iter().map(|d| d.len()).collect();
-            eprintln!("sdrsc: cuda run1 {kernel}: ins={ins_lens:?} scalars={scalars:?} out={out_len} grid={grid} block={block}");
+            eprintln!("sdrsc: cuda run1 {kernel}: ins={ins_lens:?} scalars={scalars:?} out={out_len} grid={grid:?} block={block}");
             for (i, d) in ins.iter().enumerate() {
                 let nan = d.iter().filter(|v| v.is_nan()).count();
                 eprintln!("sdrsc:   ins[{i}] ptr={:p} len={} nans={}/{} first4={:?}", d.as_ptr(), d.len(), nan, d.len(), &d[..4.min(d.len())]);
@@ -326,7 +327,7 @@ impl Cuda {
         }
         // The output slice is the first one after the inputs (bufs[ins.len()]).
         let cfg = LaunchConfig {
-            grid_dim: (grid.max(1), 1, 1),
+            grid_dim: (grid.0.max(1), grid.1.max(1), 1),
             block_dim: (block.max(32), 1, 1),
             shared_mem_bytes: 0,
         };
