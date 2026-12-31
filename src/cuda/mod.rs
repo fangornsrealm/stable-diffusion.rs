@@ -34,7 +34,7 @@ pub enum Arg<'a> {
 }
 
 /// The kernels loaded from the module, by name.
-const KERNELS: [&str; 7] = ["gemm", "gelu", "silu_k", "silu_mul_k", "norm_rows", "lincomb", "attn"];
+const KERNELS: [&str; 12] = ["gemm_t0", "gemm_t8", "gelu", "silu_k", "silu_mul_k", "norm_rows", "lincomb", "attn", "attn_hd64", "attn_hd128", "attn_hd256", "attn_causal"];
 
 struct Inner {
     ctx: Arc<CudaContext>,
@@ -402,7 +402,7 @@ fn rtc_module(arch: &str) -> Result<Vec<u8>> {
     let src = include_str!("kernels.cu");
     // The kernel source is embedded at compile time; append a revision marker so a kernels.cu
     // change always rotates the cubin cache key (stale caches can never serve a mismatched module).
-    let src = src.to_string() + "\n// sdrsc kernels.cu rev 2 (uniform gemm K-loop)\n";
+    let src = src.to_string() + "\n// sdrsc kernels.cu rev 6 (compile-time-HD attn entry points, right-sized gemm accumulators)\n";
     let tag = nvrtc::version()
         .map(|(maj, min)| format!("{maj}.{min} {}", nvrtc::extra_opts()))
         .unwrap_or_else(|| "unverified".to_string());

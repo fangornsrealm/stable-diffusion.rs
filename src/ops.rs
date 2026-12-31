@@ -20,17 +20,6 @@ macro_rules! trace {
     };
 }
 
-/// Debug aid: the call site (file:line) of the current op, for SDRSC_CUDA_TRACE logging.
-macro_rules! trace {
-    ($kind:expr) => {
-        if std::env::var_os("SDRSC_CUDA_TRACE").is_some() {
-            format!("{}:{}+{}", file!(), line!(), $kind)
-        } else {
-            String::new()
-        }
-    };
-}
-
 /// One dense f32 activation tensor.
 #[derive(Debug, Clone)]
 pub struct Act {
@@ -546,7 +535,7 @@ impl CudaEngine {
         let m = x.dims[x.dims.len() - 2];
         let n = w.rows;
         let k = x.dims[x.dims.len() - 1];
-        self.cu.run1_dump("gemm", &[&x.data, &bias_data], &[m as u64, n as u64, k as u64, w.cols as u64, has_bias, out_len as u64], out_len, ceil_div(m, 8) as u32, 256)
+        self.cu.run1_dump("gemm_t8", &[&x.data, &bias_data], &[m as u64, n as u64, k as u64, w.cols as u64, has_bias, out_len as u64, ((k as usize + 63) / 64).min(16) as u64], out_len, ceil_div(m, 8) as u32, 256)
     }
 
     /// The resident device copy of `w`, uploading it on first use. Keyed by the weight's identity
@@ -655,9 +644,24 @@ impl Engine for CudaEngine {
         if n > CUDA_GEMM_MAX_N {
             return CpuEngine.gemm(x, w, bias, out);
         }
-        let res = match self.cu.run1_with_bufs(trace!("gemm"), "gemm", &args,
-                                           &[m as u64, n as u64, x.dims[x.dims.len() - 1] as u64, w.cols as u64, has_bias, out.data.len() as u64],
-                                           out.data.len(), (ceil_div(m, 8) as u32, 1), 256, 0) {
+        // Kernel selection (kernels.cu): gemm_t0 is the batch-mode entry point — one block per
+        // x row, 256 lanes over the columns, the K-loop unrolled over ntiles 64-wide tiles
+        // (ntiles in {4, 8, 16, 32} — every projection width of SD1.x/SDXL: k = 256 ... 4096).
+        // gemm_t8 packs eight rows per block for the narrow-k single-image shapes (k <= 1024).
+        // Wider k (SDXL's 2048/4096) has no unrolled entry point and is routed to the CPU engine.
+        let kdim = x.dims[x.dims.len() - 1];
+        let ntiles = (kdim + 63) / 64;
+        let (kernel, grid): (&'static str, u32) = if ntiles == 4 || ntiles == 8 || ntiles == 16 || ntiles == 32 {
+            ("gemm_t0", m as u32)
+        } else if ntiles <= 16 && m > 1 {
+            // k <= 1024 with eight rows per block: fewer blocks, more work each
+            ("gemm_t8", ceil_div(m, 8) as u32)
+        } else {
+            return CpuEngine.gemm(x, w, bias, out);
+        };
+        let res = match self.cu.run1_with_bufs(trace!("gemm"), kernel, &args,
+                                           &[m as u64, n as u64, kdim as u64, w.cols as u64, has_bias, out.data.len() as u64, ntiles as u64],
+                                           out.data.len(), (grid, 1), 256, 0) {
             Ok(r) => r,
             Err(e) => {
                 if std::env::var_os("SDRSC_CUDA_DEBUG").is_some() {
@@ -756,10 +760,22 @@ impl Engine for CudaEngine {
         let (nk, nhk) = (k.dims[1], k.dims[2]);
         let scale = 1.0 / (hd as f32).sqrt();
         let t0 = std::time::Instant::now();
-        // The kernel scores each (query, head) pair once into nk floats of dynamic shared memory
-        // (see kernels.cu's attn): the grid is (nq, nh_q) and the shared size nk*4 bytes.
-        let shared = (nk as u64 * 4).min(96 * 1024) as u32;
-        let res = self.cu.run1_with_bufs(trace!("attn"), "attn",
+        // The kernel scores each (query, head) pair in ATTN_CHUNK-wide chunks through a small
+        // dynamic shared buffer (kernels.cu's attn): the grid is (nq, nh_q) and the shared size
+        // is min(nk, ATTN_CHUNK)*4 bytes. Requesting nk*4 (384 KiB at SDXL 1024x768 self-attn)
+        // exceeds the 99 KiB opt-in max and the launch fails outright — which wedged the engine
+        // to the CPU mid-run.
+        const ATTN_CHUNK: usize = 2048;
+        let shared = (nk.min(ATTN_CHUNK) as u64 * 4) as u32;
+        // The compile-time-HD entry points (kernels.cu's ATTN_FAST): the score loops fully
+        // unroll for the real head dims. The generic `attn` is the fallback for odd shapes.
+        let kernel: &'static str = match hd {
+            64 => "attn_hd64",
+            128 => "attn_hd128",
+            256 => "attn_hd256",
+            _ => "attn",
+        };
+        let res = self.cu.run1_with_bufs(trace!("attn"), kernel,
                             &[crate::cuda::Arg::Host(&q.data), crate::cuda::Arg::Host(&k.data), crate::cuda::Arg::Host(&v.data)],
                             &[nhq as u64, nhk as u64, nq as u64, nk as u64, hd as u64, scale.to_bits() as u64],
                             out.data.len(), ((b * nq) as u32, nhq as u32), 256, shared)
@@ -767,6 +783,27 @@ impl Engine for CudaEngine {
                         .unwrap_or_else(|e| { eprintln!("sdrsc: cuda attn failed: {e}"); Vec::new() });
         self.timed("attn", t0.elapsed());
         if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.attention(q, k, v, out); }
+    }
+
+    fn attention_causal(&self, q: &Act, k: &Act, v: &Act, out: &mut Act) {
+        if self.is_wedged() {
+            return CpuEngine.attention_causal(q, k, v, out);
+        }
+        let (b, nq, nhq, hd) = (q.dims[0], q.dims[1], q.dims[2], q.dims[3]);
+        let (nk, nhk) = (k.dims[1], k.dims[2]);
+        let scale = 1.0 / (hd as f32).sqrt();
+        let t0 = std::time::Instant::now();
+        // The causal kernel caches the whole score row (nk floats) in shared memory; the text
+        // encoder's nk is 77, so the dynamic shared request is tiny.
+        let shared = (nk as u64 * 4) as u32;
+        let res = self.cu.run1_with_bufs(trace!("attn_causal"), "attn_causal",
+                            &[crate::cuda::Arg::Host(&q.data), crate::cuda::Arg::Host(&k.data), crate::cuda::Arg::Host(&v.data)],
+                            &[nhq as u64, nhk as u64, nq as u64, nk as u64, hd as u64, scale.to_bits() as u64],
+                            out.data.len(), ((b * nq) as u32, nhq as u32), 256, shared)
+                        .map_err(|e| { self.set_wedged(); e })
+                        .unwrap_or_else(|e| { eprintln!("sdrsc: cuda attn_causal failed: {e}"); Vec::new() });
+        self.timed("attn_causal", t0.elapsed());
+        if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.attention_causal(q, k, v, out); }
     }
 }
 

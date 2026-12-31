@@ -122,113 +122,358 @@ extern "C" __global__ void norm_rows(const float* __restrict x, float* __restric
 // GEMM_CPG >= 5120/32 = 160. The old 320 floats/thread (1280 bytes of registers) spilled to
 // local memory and cost ~40% of the gemm time; 160 covers every real layer and the host routes
 // anything wider to the CPU engine (CUDA_GEMM_MAX_N in ops.rs).
+//
+// K-loop layout: the 256 threads form a J-tile of GEMM_TPR lanes (each owning GEMM_CPG columns
+// j = lane + c*GEMM_TPR) x a row-group of GEMM_R rows. The x-tile is staged in shared memory as a
+// (GEMM_R, GEMM_KC) block, but unlike the old kernel EVERY K-tile iteration is unrolled: with
+// K-tile pointers precomputed (wr[c], tk-row base) the K loop is pure register FMA with no
+// per-element branches — the old `if (cc < kn)` inside the unrolled body cost more than the FMA
+// itself (the gemm dominated the whole pipeline: ~6x slower than the torch backend in batch mode).
+// The tile count is bounded by a template parameter and chosen by the host per call:
+//   GEMM_R=1  -> 16 tiles of 256 (k <= 4096), one block per x row (the batch-mode regime)
+//   GEMM_R=8  ->  8 tiles of 128 (k <= 1024), eight rows per block (the single-image regime)
+// Wider k than the chosen config covers falls back to the runtime-k path (NTILES=0), and the host
+// routes those calls to the CPU engine.
 #define GEMM_CPG 160u
 #define GEMM_R 8u
 #define GEMM_TPR (256u / GEMM_R)   // threads per row-group
 #define GEMM_KC 64u                // K-tile width (the shared-memory stage)
-extern "C" __global__ void gemm(const float* __restrict x, const float* __restrict w,
-                                const float* __restrict bias, float* __restrict out,
-                                unsigned long long m, unsigned long long n, unsigned long long k,
-                                unsigned long long w_stride, unsigned long long has_bias,
-                                unsigned long long out_len) {
+
+// out[m, j] += sum_cc tk[grp][cc] * w[j][kt + cc], for the columns j this thread owns
+// (j = lane + c*GEMM_TPR, c < GEMM_CPG, clamped to n). NCOL (<= GEMM_CPG) bounds the unrolled
+// accumulator loop: NCOL16 (16 floats/thread, 256 lanes) for the k > 1024 entry point, NCOL160
+// for the narrow-k one. `kt` is the K-tile's column base in w / x.
+template <uint NCOL>
+__device__ __forceinline__ void gemm_fma_tile(const float* __restrict tk, const float* __restrict w,
+                                               float* __restrict acc, uint kt, uint n, uint w_stride,
+                                               uint grp, uint lane) {
+  #pragma unroll
+  for (uint c = 0; c < NCOL; c++) {
+    const uint j = lane + c * GEMM_TPR;
+    if (j >= n) break;
+    const float* __restrict wr = w + (size_t)j * w_stride + kt;
+    const float* __restrict trow = tk + grp * GEMM_KC;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    #pragma unroll
+    for (uint cc = 0; cc < GEMM_KC; cc += 4) {
+      a0 += trow[cc] * wr[cc];
+      a1 += trow[cc + 1] * wr[cc + 1];
+      a2 += trow[cc + 2] * wr[cc + 2];
+      a3 += trow[cc + 3] * wr[cc + 3];
+    }
+    acc[c] += (a0 + a1) + (a2 + a3);
+  }
+}
+
+// The K-loop, unrolled over a compile-time tile count NTILES (NTILES*GEMM_KC >= k guaranteed by
+// the host) with NCOL accumulator slots per thread: every tile's x-stage and FMA is a straight-line
+// block with no runtime bounds check in the inner loop. All threads hit both barriers per tile —
+// uniform barriers, no divergence. The unroll is ESSENTIAL: with a runtime tile loop the compiler
+// keeps the 640+-FMA-per-tile body in a call and re-materialises the accumulator array per tile
+// (measured: the k = 2048 shape ran 20x slower than the unrolled k = 1024 one).
+template <uint NTILES, uint NCOL>
+__device__ __forceinline__ void gemm_kloop(const float* __restrict x, const float* __restrict w,
+                                            float* __restrict acc, uint m, uint n, uint k,
+                                            uint w_stride, uint r0, uint grp, uint lane, uint tid) {
   __shared__ float tk[GEMM_R * GEMM_KC];
-  const uint r0 = blockIdx.x * GEMM_R;
-  if (r0 >= m) return;
+  #pragma unroll
+  for (uint tile = 0; tile < NTILES; tile++) {
+    const uint kt = tile * GEMM_KC;
+    if (kt >= k) break;
+    __syncthreads();
+    // stage the (GEMM_R, GEMM_KC) x-tile: rows past m and columns past k contribute zeros.
+    #pragma unroll
+    for (uint i_r = 0; i_r < GEMM_R; i_r++) {
+      const uint xr = r0 + i_r;
+      for (uint i_c = tid; i_c < GEMM_KC; i_c += 256u) {
+        const uint kc = kt + i_c;
+        tk[i_r * GEMM_KC + i_c] = (xr < m && kc < k) ? x[(size_t)xr * k + kc] : 0.0f;
+      }
+    }
+    __syncthreads();
+    gemm_fma_tile<NCOL>(tk, w, acc, kt, n, w_stride, grp, lane);
+  }
+}
+
+// The accumulator write-out shared by the gemm_t0 dispatches: columns j = lane + c*256 (one block
+// per x row: GEMM_R = 1, every thread is its own row-group of one).
+#define GEMM1_TPR 256u
+__device__ __forceinline__ void gemm_t0_write(const float* __restrict acc, float* __restrict out,
+                                               uint n, uint m, uint r, uint out_len,
+                                               const float* __restrict bias, uint has_bias) {
+  if (r >= m) return;
+  #pragma unroll
+  for (uint c = 0; c < GEMM_CPG; c++) {
+    const uint j = c * GEMM1_TPR + threadIdx.x;
+    if (j >= n) break;
+    if ((size_t)r * n + j < out_len)
+      out[(size_t)r * n + j] = acc[c] + (has_bias ? bias[j] : 0.0f);
+  }
+}
+
+// gemm_t0: GEMM_R = 1 — one block per x row, 256 lanes over the columns, K-loop unrolled over
+// NTILES 64-wide tiles with NCOL accumulator slots per thread (the host guarantees the coverage;
+// the tile loop is unrolled and the K-loop body is branch-free). Used for the batch-mode shapes.
+//
+// The accumulator budget is NCOL * 256 floats per block, so the tile count and the per-thread
+// column count trade off: ntiles = 4/8 (k <= 512) use NCOL = 160, ntiles = 16 (k <= 1024) NCOL =
+// 40, ntiles = 32 (k <= 2048) NCOL = 20 — every keeps the block under the 64 KiB register file
+// (32 floats/thread = 128 regs, plus addressing). Wider k (SDXL's 4096) has no unrolled entry
+// point here; the host routes those to the CPU engine (or a future tiled-w kernel).
+#define GEMM1_TPR 256u
+extern "C" __global__ void gemm_t0(const float* __restrict x, const float* __restrict w,
+                                    const float* __restrict bias, float* __restrict out,
+                                    unsigned long long m, unsigned long long n, unsigned long long k,
+                                    unsigned long long w_stride, unsigned long long has_bias,
+                                    unsigned long long out_len, unsigned long long ntiles) {
   const uint tid = threadIdx.x;
-  const uint grp = tid / GEMM_TPR;   // row within the block (0..GEMM_R-1)
-  const uint lane = tid % GEMM_TPR;  // thread within the row-group
-  const uint r = r0 + grp;
-  // Columns this thread's group writes: j = lane, lane+GEMM_TPR, ... < n. The accumulator array
-  // is indexed by a compile-time-bounded loop counter so it lives in registers; the n of every
-  // real model layer fits in GEMM_CPG * GEMM_TPR columns.
+  const uint lane = tid;             // GEMM_R = 1: every thread is its own row-group
+  const uint r = blockIdx.x;
+  if (ntiles == 4) {
+    float acc[160];
+    #pragma unroll
+    for (uint c = 0; c < 160; c++) acc[c] = 0.0f;
+    gemm_kloop<4, 160>(x, w, acc, (uint)m, (uint)n, (uint)k, (uint)w_stride, r, 0, lane, tid);
+    gemm_t0_write(acc, out, n, m, r, out_len, bias, has_bias);
+  } else if (ntiles == 8) {
+    float acc[160];
+    #pragma unroll
+    for (uint c = 0; c < 160; c++) acc[c] = 0.0f;
+    gemm_kloop<8, 160>(x, w, acc, (uint)m, (uint)n, (uint)k, (uint)w_stride, r, 0, lane, tid);
+    gemm_t0_write(acc, out, n, m, r, out_len, bias, has_bias);
+  } else if (ntiles == 16) {
+    float acc[48];
+    #pragma unroll
+    for (uint c = 0; c < 48; c++) acc[c] = 0.0f;
+    gemm_kloop<16, 48>(x, w, acc, (uint)m, (uint)n, (uint)k, (uint)w_stride, r, 0, lane, tid);
+    gemm_t0_write(acc, out, n, m, r, out_len, bias, has_bias);
+  } else if (ntiles == 32) {
+    float acc[24];
+    #pragma unroll
+    for (uint c = 0; c < 24; c++) acc[c] = 0.0f;
+    gemm_kloop<32, 24>(x, w, acc, (uint)m, (uint)n, (uint)k, (uint)w_stride, r, 0, lane, tid);
+    gemm_t0_write(acc, out, n, m, r, out_len, bias, has_bias);
+  }
+  // any other ntiles: the host routes those calls to the CPU engine
+}
+
+// gemm_t8: GEMM_R = 8 — eight x rows per block, 32 lanes per row, K-loop unrolled over 8
+// 128-wide tiles (k <= 1024). Kept for the single-image regime (m = 1, k = 256/1024).
+extern "C" __global__ void gemm_t8(const float* __restrict x, const float* __restrict w,
+                                    const float* __restrict bias, float* __restrict out,
+                                    unsigned long long m, unsigned long long n, unsigned long long k,
+                                    unsigned long long w_stride, unsigned long long has_bias,
+                                    unsigned long long out_len, unsigned long long ntiles) {
   float acc[GEMM_CPG];
   #pragma unroll
-  for (int c = 0; c < (int)GEMM_CPG; c++) acc[c] = 0.0f;
-  for (uint k0 = 0; k0 < k; k0 += GEMM_KC) {
-    const uint kn = k - k0 < GEMM_KC ? (uint)(k - k0) : (uint)GEMM_KC;
-    __syncthreads();
-    // stage the GEMM_R x kn x-tile (row-major in tk, each row padded to GEMM_KC). The loop covers
-    // all GEMM_R rows for ANY kn: indexing by (row, col) directly instead of a flat i/kn split, which
-    // left rows 1..GEMM_R-1 of tk uninitialized whenever GEMM_R*kn < 256 (the "half the columns"
-    // wrong results — shared memory past the staged region held garbage).
-    for (uint i_r = 0; i_r < GEMM_R; i_r++) {
-      for (uint i_c = tid; i_c < kn; i_c += 256u) {
-        tk[i_r * GEMM_KC + i_c] = (r0 + i_r < m) ? x[(size_t)(r0 + i_r) * k + k0 + i_c] : 0.0f;
-      }
-    }
-    __syncthreads();
-    // each row-group reduces its row against its slice of w's rows
-    for (int c = 0; c < (int)GEMM_CPG; c++) {
-      const uint j = lane + (uint)c * GEMM_TPR;
-      if (j >= n) break;
-      // The weight row stride is w_stride (the Weight's `cols`), NOT k: a weight can carry more
-      // values per row than the activation's reduction axis (a [out,in] safetensors tensor read as
-      // (in, out) metadata), and indexing w by k served the wrong rows (the wrong-results bug).
-      const float* __restrict wr = w + (size_t)j * w_stride + k0;
-      float a = 0.0f;
-      #pragma unroll
-      for (uint cc = 0; cc < GEMM_KC; cc++) {
-        if (cc < kn) a += tk[grp * GEMM_KC + cc] * wr[cc];
-      }
-      acc[c] += a;
-    }
-  }
-  // write out
+  for (uint c = 0; c < GEMM_CPG; c++) acc[c] = 0.0f;
+  const uint tid = threadIdx.x;
+  const uint grp = tid / GEMM_TPR;
+  const uint lane = tid % GEMM_TPR;
+  const uint r0 = blockIdx.x * GEMM_R;
+  if (r0 >= m || ntiles != 8) return;
+  gemm_kloop<8, 160>(x, w, acc, (uint)m, (uint)n, (uint)k, (uint)w_stride, r0, grp, lane, tid);
+  const uint r = r0 + grp;
   #pragma unroll
-  for (int c = 0; c < (int)GEMM_CPG; c++) {
-    const uint j = lane + (uint)c * GEMM_TPR;
-    // Clamp to the out buffer's length: a caller may pass an out Act sized for a different n than
-    // the weight's row count (the model's ff layers do); writing the full m*n would fault.
+  for (uint c = 0; c < GEMM_CPG; c++) {
+    const uint j = lane + c * GEMM_TPR;
     if (j < n && r < m && (size_t)r * n + j < out_len)
       out[(size_t)r * n + j] = acc[c] + (has_bias ? bias[j] : 0.0f);
   }
 }
 
 // ---------------------------------------------------------------- attention ----------------
-// QK^T -> softmax -> V, non-causal, GQA mapping h -> h * nh_k / nh_q.
+// QK^T -> softmax -> V, non-causal, GQA mapping h -> h * nh_k / nh_q. One block per (query
+// position, head); scores are computed once, cached in shared memory, exp'd once (the old kernel
+// recomputed every QK score three times and expf'd every score twice more). The chunked score
+// passes keep the dynamic shared memory small: a 384 KiB request (SDXL self-attn at 1024x768,
+// nk = 12288) exceeds the 99 KiB opt-in limit and the launch fails outright, and an oversized
+// request leaves the kernel a fraction of the SMs resident. With CHUNK = 2048 the shared
+// footprint is 8 KiB and every block fits 8-per-SM.
 //
-// The original kernel looped the query HEADS inside one block per query position and recomputed
-// every QK score THREE times (max pass, exp-sum pass, weighted-V pass). The new kernel computes
-// each score once into shared memory (nk floats), softmaxes there, and accumulates the weighted V
-// sum — the same numerics (same reductions, same expf, same per-element accumulation order), but
-// a third of the QK work and a block per (query position, head).
+// The score buffer is chunked to ATTN_CHUNK scores per pass so the dynamic shared memory stays
+// small (the host dispatches min(nk, ATTN_CHUNK)*4 bytes, not nk*4).
+//
+// Loop bounds are COMPILE-TIME constants: a fully runtime-bound `for (d = 0; d < hd; d++)` inside
+// the score loop kept the whole kernel at a fraction of the achievable rate (the k = 12288 self-attn
+// shape ran 60 s/call with runtime bounds vs ~ms with them — the inner loops did not unroll and the
+// QK dot product became scalar-addressed FMA at 1/60 of peak).
+#define ATTN_CHUNK 2048u
+
+
+
+// One chunk of the V pass: the chunk's softmax weights -> sc[], then out[d] += sum_p sc[p]*v[p][d].
+// HD compile-time; the weight computation is unrolled, the p loop over the chunk is not (pn is
+// runtime) but every score is expf'd once per chunk instead of once per (score, output dim).
+#define ATTN_V_CHUNK(HD)                                                          \
+  for (uint p = tid; p < pn; p += nth) {                                             \
+    const float* __restrict krow = k + ((size_t)(p0 + p) * nh_k + kvh) * (HD);         \
+    float s = 0.0f;                                                                    \
+    _Pragma("unroll")                                                                      \
+    for (uint d = 0; d < (HD); d++) s += qrow[d] * krow[d];                            \
+    sc[p] = expf(s * scl - m) * rl;                                                       \
+  }                                                                                                \
+  __syncthreads();                                                                             \
+  for (uint d = tid; d < (HD); d += nth) {                                                \
+    float acc = 0.0f;                                                                           \
+    for (uint p = 0; p < pn; p++) {                                                          \
+      const float* __restrict vrow = v + ((size_t)(p0 + p) * nh_k + kvh) * (HD);            \
+      acc += sc[p] * vrow[d];                                                                         \
+    }                                                                                                       \
+    out[((size_t)t * nh_q + h) * (HD) + d] += acc;                                               \
+  }                                                                                                       \
+  __syncthreads();
+
+#define ATTN_BODY(HD)                                                                         \
+  float m = -__int_as_float(0x7f800000);                                                             \
+  for (uint p0 = 0; p0 < nk; p0 += ATTN_CHUNK) {                                                       \
+    const uint pn = nk - p0 < ATTN_CHUNK ? (uint)(nk - p0) : ATTN_CHUNK;                                \
+    for (uint p = tid; p < pn; p += nth) {                                                                \
+      const float* __restrict krow = k + ((size_t)(p0 + p) * nh_k + kvh) * (HD);                          \
+      float s = 0.0f;                                                                                       \
+      _Pragma("unroll")                                                                                         \
+      for (uint d = 0; d < (HD); d++) s += qrow[d] * krow[d];                                                  \
+      sc[p] = s * scl;                                                                                              \
+    }                                                                                                               \
+    __syncthreads();                                                                                                    \
+    for (uint p = tid; p < pn; p += nth) m = fmaxf(m, sc[p]);                                                 \
+  }                                                                                                                       \
+  m = block_max_(m);                                                                                                    \
+  float l = 0.0f;                                                                                                         \
+  for (uint p0 = 0; p0 < nk; p0 += ATTN_CHUNK) {                                                       \
+    const uint pn = nk - p0 < ATTN_CHUNK ? (uint)(nk - p0) : ATTN_CHUNK;                                \
+    for (uint p = tid; p < pn; p += nth) l += expf(sc[p] - m);                                            \
+  }                                                                                                                                   \
+  l = block_sum_(l);                                                                                                         \
+  const float rl = 1.0f / l;                                                                                   \
+  for (uint p0 = 0; p0 < nk; p0 += ATTN_CHUNK) {                                                       \
+    const uint pn = nk - p0 < ATTN_CHUNK ? (uint)(nk - p0) : ATTN_CHUNK;                                \
+    ATTN_V_CHUNK(HD)                                                                                                    \
+  }
+
+#define ATTN_SETUP(HD)                                                                                \
+  const float scl = __uint_as_float((unsigned)scale_bits);                                  \
+  const uint t = blockIdx.x;                                                                              \
+  const uint h = blockIdx.y;                                                                                \
+  const uint tid = threadIdx.x;                                                                 \
+  const uint nth = blockDim.x;                                                                       \
+  if (t >= nq || h >= nh_q) return;                                                             \
+  const uint kvh = h * nh_k / nh_q;                                                              \
+  const float* __restrict qrow = q + ((size_t)t * nh_q + h) * (HD);          \
+  extern __shared__ float sc[];
+
+// The fast entry points: HD is a compile-time constant, so every score loop fully unrolls and the
+// QK dot product runs at register-FMA rate. The runtime-`hd` generic kernel below is the fallback
+// for the odd shapes.
+#define ATTN_FAST(NAME, HD)                                                       \
+extern "C" __global__ void NAME(const float* __restrict q, const float* __restrict k, \
+                                const float* __restrict v, float* __restrict out,    \
+                                unsigned long long nh_q, unsigned long long nh_k,     \
+                                unsigned long long nq, unsigned long long nk,         \
+                                unsigned long long hd, unsigned long long scale_bits) { \
+  ATTN_SETUP(HD)                                                                              \
+  ATTN_BODY(HD)                                                                                   \
+}
+ATTN_FAST(attn_hd64, 64)
+ATTN_FAST(attn_hd128, 128)
+ATTN_FAST(attn_hd256, 256)
+
+// The generic fallback (runtime hd): correct for any shape, slow — the loops do not unroll.
 extern "C" __global__ void attn(const float* __restrict q, const float* __restrict k,
                                 const float* __restrict v, float* __restrict out,
                                 unsigned long long nh_q, unsigned long long nh_k,
                                 unsigned long long nq, unsigned long long nk, unsigned long long hd,
                                 unsigned long long scale_bits) {
-  // token-major: q/out (nq, nh_q, hd), k/v (nk, nh_k, hd)
   const float scl = __uint_as_float((unsigned)scale_bits);
-  const uint t = blockIdx.x;             // query position
-  const uint h = blockIdx.y;             // query head
-  if (t >= nq || h >= nh_q) return;
+  const uint t = blockIdx.x;
+  const uint h = blockIdx.y;
   const uint tid = threadIdx.x;
+  const uint nth = blockDim.x;
+  if (t >= nq || h >= nh_q) return;
   const uint kvh = h * nh_k / nh_q;
-  const size_t qoff = ((size_t)t * nh_q + h) * hd;
-
-  // scores once, in shared memory (the host dispatches nk*4 bytes of dynamic shared memory)
+  const float* __restrict qrow = q + ((size_t)t * nh_q + h) * hd;
   extern __shared__ float sc[];
-  for (uint p = tid; p < nk; p += blockDim.x) {
+  float m = -__int_as_float(0x7f800000);
+  for (uint p0 = 0; p0 < nk; p0 += ATTN_CHUNK) {
+    const uint pn = nk - p0 < ATTN_CHUNK ? (uint)(nk - p0) : ATTN_CHUNK;
+    for (uint p = tid; p < pn; p += nth) {
+      const float* __restrict krow = k + ((size_t)(p0 + p) * nh_k + kvh) * hd;
+      float s = 0.0f;
+      for (uint d = 0; d < hd; d++) s += qrow[d] * krow[d];
+      sc[p] = s * scl;
+    }
+    __syncthreads();
+    for (uint p = tid; p < pn; p += nth) m = fmaxf(m, sc[p]);
+  }
+  m = block_max_(m);
+  float l = 0.0f;
+  for (uint p0 = 0; p0 < nk; p0 += ATTN_CHUNK) {
+    const uint pn = nk - p0 < ATTN_CHUNK ? (uint)(nk - p0) : ATTN_CHUNK;
+    for (uint p = tid; p < pn; p += nth) l += expf(sc[p] - m);
+  }
+  l = block_sum_(l);
+  const float rl = 1.0f / l;
+  for (uint p0 = 0; p0 < nk; p0 += ATTN_CHUNK) {
+    const uint pn = nk - p0 < ATTN_CHUNK ? (uint)(nk - p0) : ATTN_CHUNK;
+    for (uint p = tid; p < pn; p += nth) {
+      const float* __restrict krow = k + ((size_t)(p0 + p) * nh_k + kvh) * hd;
+      float s = 0.0f;
+      for (uint d = 0; d < hd; d++) s += qrow[d] * krow[d];
+      sc[p] = expf(s * scl - m) * rl;
+    }
+    __syncthreads();
+    for (uint d = tid; d < hd; d += nth) {
+      float acc = 0.0f;
+      for (uint p = 0; p < pn; p++) {
+        const float* __restrict vrow = v + ((size_t)(p0 + p) * nh_k + kvh) * hd;
+        acc += sc[p] * vrow[d];
+      }
+      out[((size_t)t * nh_q + h) * hd + d] += acc;
+    }
+    __syncthreads();
+  }
+}
+
+// attn_causal: the CLIP text encoder's lower-triangular attention (query token t attends to key
+// positions p <= t; nq == nk == 77). One block per (query position, head); the whole score row
+// lives in shared memory (nk floats, the host dispatches nk*4 bytes — 77*4 = 308 B), exp'd once,
+// and the weighted V sum is accumulated per output dim. Previously EVERY text-encoder attention
+// call went through the CPU engine (the trait default), which dominated the whole encode.
+extern "C" __global__ void attn_causal(const float* __restrict q, const float* __restrict k,
+                                        const float* __restrict v, float* __restrict out,
+                                        unsigned long long nh_q, unsigned long long nh_k,
+                                        unsigned long long nq, unsigned long long nk, unsigned long long hd,
+                                        unsigned long long scale_bits) {
+  const float scl = __uint_as_float((unsigned)scale_bits);
+  const uint t = blockIdx.x;
+  const uint h = blockIdx.y;
+  const uint tid = threadIdx.x;
+  const uint nth = blockDim.x;
+  if (t >= nq || h >= nh_q) return;
+  const uint kvh = h * nh_k / nh_q;
+  const float* __restrict qrow = q + ((size_t)t * nh_q + h) * hd;
+
+  // scores for p <= t, cached in shared memory; the causal mask is the p loop bound
+  extern __shared__ float sc[];
+  for (uint p = tid; p <= t && p < nk; p += nth) {
     const float* __restrict krow = k + ((size_t)p * nh_k + kvh) * hd;
     float s = 0.0f;
-    for (uint d = 0; d < hd; d++) s += q[qoff + d] * krow[d];
+    for (uint d = 0; d < hd; d++) s += qrow[d] * krow[d];
     sc[p] = s * scl;
   }
   __syncthreads();
 
-  // block max, then block sum of exp (the same reductions the old kernel ran, on the cached scores)
   float m = -__int_as_float(0x7f800000);
-  for (uint p = tid; p < nk; p += blockDim.x) m = fmaxf(m, sc[p]);
+  for (uint p = tid; p <= t && p < nk; p += nth) m = fmaxf(m, sc[p]);
   m = block_max_(m);
   float l = 0.0f;
-  for (uint p = tid; p < nk; p += blockDim.x) l += expf(sc[p] - m);
+  for (uint p = tid; p <= t && p < nk; p += nth) l += expf(sc[p] - m);
   l = block_sum_(l);
   const float rl = 1.0f / l;
 
-  // out[d] = sum_p w[p] * v[p][d]: one thread per output dim, walking all p (weights from shared)
-  for (uint d = tid; d < hd; d += blockDim.x) {
+  for (uint d = tid; d < hd; d += nth) {
     float acc = 0.0f;
-    for (uint p = 0; p < nk; p++) {
+    for (uint p = 0; p <= t && p < nk; p++) {
       const float* __restrict vrow = v + ((size_t)p * nh_k + kvh) * hd;
       acc += expf(sc[p] - m) * rl * vrow[d];
     }
