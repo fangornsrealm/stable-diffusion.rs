@@ -24,7 +24,7 @@ use axum::Router;
 use rand::{Rng, SeedableRng};
 use crate::args::Args;
 use crate::config::{self, Config};
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::future::IntoFuture as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -32,12 +32,24 @@ use std::time::{Duration, Instant};
 
 pub const ASSETS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/webui");
 
+/// Maximum per-job batch size (TODO: "a useful batch size limit would be 100 or 256").
+pub const MAX_BATCH: u32 = 256;
+
+
+
 /// Server-wide state shared with all handlers.
 #[derive(Clone)]
 struct AppState {
     cfg: Arc<Mutex<Config>>,
     inner: Arc<Mutex<Inner>>,
+    /// Full paths written by finished jobs (the Gallery lists these).
+    wrote: Arc<Mutex<Vec<String>>>,
 }
+
+/// The cooperative-abort cancellation slot handed to
+/// [`crate::generate_from_args_with_abort`]: holds the running generator's abort
+/// flag while a job is sampling. The Stop endpoint sets it, the worker clears it.
+type AbortSlot = crate::AbortSlot;
 
 impl AppState {
     /// The configured output directory (created on demand).
@@ -49,7 +61,6 @@ impl AppState {
 }
 
 /// Queue/job bookkeeping. Guarded by `Inner`'s mutex.
-#[derive(Default)]
 struct Inner {
     queue: VecDeque<Job>,
     /// The job currently being sampled, if any.
@@ -61,11 +72,29 @@ struct Inner {
     eta_secs: f64,
     started: Option<Instant>,
     log: VecDeque<String>,
-    /// Files being written right now (hidden from listings until the job finishes).
-    pending_files: HashSet<String>,
     job_count: u64,
     /// Total steps across all queued+current jobs, for the progress bar.
     queued_steps: u64,
+    /// Cooperative cancellation: set while a job runs, cleared by the Stop endpoint.
+    abort: AbortSlot,
+}
+
+impl Default for Inner {
+    fn default() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            current: None,
+            paused: false,
+            progress: 0,
+            progress_total: 0,
+            eta_secs: 0.0,
+            started: None,
+            log: VecDeque::new(),
+            job_count: 0,
+            queued_steps: 0,
+            abort: Arc::new(Mutex::new(None)),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -172,8 +201,9 @@ fn parse_txt2img(app: &AppState, body: &str, content_type: Option<&str>) -> Resu
     if batch == 0 {
         batch = 1;
     }
-    if batch > 64 {
-        return Err("batch size capped at 64".into());
+    // generous per-job batch cap (a job is one prompt; the queue spreads the load)
+    if batch > MAX_BATCH {
+        return Err(format!("batch size capped at {MAX_BATCH}"));
     }
 
     if w == 0 || h == 0 || w % 8 != 0 || h % 8 != 0 {
@@ -203,8 +233,8 @@ fn parse_txt2img(app: &AppState, body: &str, content_type: Option<&str>) -> Resu
         seed as u64
     };
 
-    // Output naming: the pipeline auto-names `<number>-<ISO date>-<model>.jpg` when it
-    // receives the "-" sentinel; the WebUI resolves the real name from the queue/gallery.
+    // Output naming: the pipeline auto-names `<000001>-<ISO date>-<model>.<ext>` when it
+    // receives the "-" sentinel; the WebUI resolves the real name from the log + gallery.
     let out = PathBuf::from("-");
     let args = Args {
         model,
@@ -388,9 +418,11 @@ pub fn serve(cli_args: &[String]) -> Result<()> {
     }
     cfg.save()?;
 
+    let wrote: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let state = AppState {
         cfg: Arc::new(Mutex::new(cfg)),
         inner: Arc::new(Mutex::new(Inner::default())),
+        wrote: wrote.clone(),
     };
     {
         let dir = state.outputs();
@@ -413,6 +445,8 @@ pub fn serve(cli_args: &[String]) -> Result<()> {
         .route("/api/queue", get(api_queue))
         .route("/api/queue/pause", post(api_queue_pause))
         .route("/api/queue/resume", post(api_queue_resume))
+        .route("/api/queue/stop", post(api_queue_stop))
+        .route("/api/outputs", get(api_outputs))
         .route("/api/log", get(api_log))
         .route("/txt2img", post(txt2img))
         .route("/outputs/{file}", get(serve_output))
@@ -491,6 +525,7 @@ fn config_json(cfg: &Config) -> serde_json::Value {
             "batch": cfg.defaults.batch,
             "output_ext": cfg.defaults.output_ext,
         },
+        "max_batch": MAX_BATCH,
         "config_path": config::config_path().to_string_lossy(),
     })
 }
@@ -676,6 +711,12 @@ async fn api_log(State(app): State<AppState>) -> Json<serde_json::Value> {
     Json(serde_json::json!({ "log": inner.log }))
 }
 
+/// Files the finished jobs wrote, oldest first — the Gallery lists them.
+async fn api_outputs(State(app): State<AppState>) -> Json<serde_json::Value> {
+    let wrote = app.wrote.lock().unwrap();
+    Json(serde_json::json!({ "files": *wrote, "dir": app.outputs().to_string_lossy() }))
+}
+
 fn push_log(inner: &mut Inner, line: String) {
     inner.log.push_back(line);
     while inner.log.len() > 500 {
@@ -707,9 +748,6 @@ async fn txt2img(
     {
         let mut inner = app.inner.lock().unwrap();
         inner.queued_steps += job.args.steps as u64 * job.args.batch as u64;
-        for f in &job.outputs {
-            inner.pending_files.insert(f.clone());
-        }
         let desc = job.primary_output();
         inner.queue.push_back(job);
         push_log(&mut inner, format!("sdrsc-web: queued ({desc})"));
@@ -722,6 +760,35 @@ async fn api_queue_pause(State(app): State<AppState>) -> impl IntoResponse {
     inner.paused = true;
     push_log(&mut inner, "sdrsc-web: queue paused (current job finishes)".into());
     Json(serde_json::json!({ "paused": true }))
+}
+
+/// Stop button: abort the current render INCLUDING the rest of its batch (the
+/// generator stops mid-denoise) and drop every still-queued job; the queue keeps
+/// running (idle) afterwards.
+async fn api_queue_stop(State(app): State<AppState>) -> impl IntoResponse {
+    let mut inner = app.inner.lock().unwrap();
+    let running = inner.current.is_some();
+    let mut stopped = false;
+    if running {
+        if let Ok(guard) = inner.abort.lock() {
+            if let Some(flag) = guard.as_ref() {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                stopped = true;
+            }
+        }
+    }
+    let dropped = inner.queue.len();
+    inner.queued_steps = 0;
+    inner.queue.clear();
+    push_log(
+        &mut inner,
+        if stopped {
+            format!("sdrsc-web: STOP — aborting the current render and its batch ({dropped} queued job(s) dropped)")
+        } else {
+            format!("sdrsc-web: queue cleared ({dropped} job(s) dropped)")
+        },
+    );
+    Json(serde_json::json!({ "stopped": stopped, "queue_cleared": dropped }))
 }
 
 async fn api_queue_resume(State(app): State<AppState>) -> impl IntoResponse {
@@ -807,33 +874,62 @@ fn generation_worker(app: AppState) {
             }
         }
 
+        // The log sink also harvests the pipeline's `sdrsc: wrote <path>` lines into
+        // the shared `wrote` list, so the Gallery/Output panel can show the files
+        // wherever the pipeline actually stored them.
         let worker = app.clone();
-        let outcome = crate::generate_from_args(job.args.clone(), move |line| {
+        let wrote: Arc<Mutex<Vec<String>>> = app.wrote.clone();
+        let mut log_sink = move |line: String| {
+            if let Some(rest) = line.strip_prefix("sdrsc: wrote ") {
+                let path = rest.split(" (").next().unwrap_or(rest).trim().to_string();
+                if let Ok(mut w) = wrote.lock() {
+                    if !w.contains(&path) {
+                        w.push(path);
+                        if w.len() > 512 {
+                            w.remove(0);
+                        }
+                    }
+                }
+            }
             let mut inner = worker.inner.lock().unwrap();
             inner.log.push_back(line);
             while inner.log.len() > 500 {
                 inner.log.pop_front();
             }
-        });
+        };
+        // The abort slot is an Arc clone: the generation thread registers its abort
+        // flag in it, the Stop endpoint looks it up and sets it.
+        let abort_slot = app.inner.lock().unwrap().abort.clone();
+        let outcome = crate::generate_from_args_with_abort(
+            job.args.clone(),
+            &mut log_sink,
+            &abort_slot,
+        );
 
         {
             let mut inner = app.inner.lock().unwrap();
+            // release the abort flag for the next job
+            if let Ok(mut g) = inner.abort.lock() {
+                *g = None;
+            }
             inner.progress = inner.progress_total;
             inner.current = None;
             match outcome {
                 Ok(()) => {
                     inner.job_count += 1;
-                    for f in &job.outputs {
-                        inner.pending_files.remove(f);
-                    }
                     inner.started = None;
                 }
                 Err(e) => {
-                    inner.log.push_back(format!("sdrsc-web: FAILED: {e:#}"));
-                    // remove partially-written images so the gallery stays consistent
-                    for f in &job.outputs {
-                        let _ = std::fs::remove_file(app.outputs().join(f));
+                    let aborted = format!("{e:#}").contains("aborted by user");
+                    if aborted {
+                        inner.log.push_back(
+                            "sdrsc-web: STOPPED: current render (and the rest of its batch) \
+aborted; continuing with the next queued job".to_string(),
+                        );
+                    } else {
+                        inner.log.push_back(format!("sdrsc-web: FAILED: {e:#}"));
                     }
+                    inner.started = None;
                 }
             }
         }

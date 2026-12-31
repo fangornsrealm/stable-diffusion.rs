@@ -34,6 +34,8 @@ pub mod config;
 use anyhow::Context;
 use clap::Parser;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 
@@ -67,6 +69,20 @@ fn build_sdxl_y(w: u32, h: u32) -> Vec<f32> {
 pub fn generate_from_args<F: FnMut(String)>(
     mut args: args::Args,
     mut on_event: F,
+) -> anyhow::Result<()> {
+    generate_from_args_with_abort(args, &mut on_event, &Arc::new(Mutex::new(None)))
+}
+
+/// Cooperative-abort cancellation slot: the WebUI stores the generator's abort flag
+/// here while a job runs, so its "Stop" endpoint can set it from the API thread.
+pub type AbortSlot = Arc<Mutex<Option<Arc<AtomicBool>>>>;
+
+/// As [`generate_from_args`], but registers the generator's abort flag in `abort`
+/// while the batch runs (None = no cancellation possible).
+pub fn generate_from_args_with_abort<F: FnMut(String)>(
+    mut args: args::Args,
+    on_event: &mut F,
+    abort: &AbortSlot,
 ) -> anyhow::Result<()> {
     let mut say = |s: String| on_event(s);
     let t0 = Instant::now();
@@ -192,12 +208,20 @@ pub fn generate_from_args<F: FnMut(String)>(
     // ---- denoise + decode ----
     let mut gen = generator::Generator::new(&file, &ctx)?;
     gen.set_lora_weights(merged_weights);
+    // Cooperative cancellation (WebUI Stop button): register the abort flag before the
+    // batch so it can be triggered from the API thread.
+    if let Ok(mut g) = abort.lock() {
+        *g = Some(gen.abort_handle());
+    }
     let imgs = {
         let t = Instant::now();
         let v = gen.generate_batch(&mut ctx)?;
         say(format!("sdrsc: generate in {:.2?}", t.elapsed()));
         v
     };
+    if let Ok(mut g) = abort.lock() {
+        *g = None;
+    }
 
     // ---- optional 4x upscale ----
     let imgs = if args.upscale.is_empty() {
@@ -223,10 +247,25 @@ pub fn generate_from_args<F: FnMut(String)>(
         out
     };
 
+    // ---- EXIF/PNG metadata: prompt, negative prompt and generation parameters ----
+    let meta_text = generation_metadata(
+        &args.prompt,
+        &args.negative_prompt,
+        &args,
+        args.backend_name(),
+        t0.elapsed(),
+    );
+
     for (i, rgb) in imgs.iter().enumerate() {
+        // Stop button: nothing more is written once the abort flag is set; the
+        // remaining batch images are discarded (the WebUI keeps the next jobs).
+        if abort_aborted(abort) {
+            anyhow::bail!("generation aborted by user after {i} image(s)");
+        }
         // Output naming:
-        //   - output == "-" (the WebUI's auto-naming request): <number>-<ISO date>-<model>.jpg
-        //     in the configured output directory.
+        //   - output == "-" (the WebUI's auto-naming request): <000001>-<ISO date>-<model>.jpg
+        //     in the configured output directory (the numeric prefix is zero-padded to
+        //     six digits so names sort lexicographically).
         //   - a real path: used as-is (single) or with a <stem>-<i><ext> suffix (batch).
         let path = if args.output.as_os_str() == "-" {
             let stem = args
@@ -239,10 +278,11 @@ pub fn generate_from_args<F: FnMut(String)>(
                 .with_context(|| format!("create output dir {}", out_dir.display()))?;
             let n = model_io::next_output_number(&out_dir);
             let date = iso_date();
+            let ext = args.output_ext(cfg.defaults.output_ext.clone());
             let name = if imgs.len() == 1 {
-                format!("{n}-{date}-{stem}.jpg")
+                format!("{n:06}-{date}-{stem}.{ext}")
             } else {
-                format!("{n}-{date}-{stem}-{i}.jpg")
+                format!("{n:06}-{date}-{stem}-{i}.{ext}")
             };
             out_dir.join(name)
         } else if imgs.len() == 1 {
@@ -263,7 +303,7 @@ pub fn generate_from_args<F: FnMut(String)>(
                 ext
             ))
         };
-        model_io::save_image(rgb, &path)?;
+        model_io::save_image_meta(rgb, &path, Some(&meta_text))?;
         say(format!(
             "sdrsc: wrote {} ({}x{}) — total {:.2?}",
             path.display(),
@@ -273,6 +313,40 @@ pub fn generate_from_args<F: FnMut(String)>(
         ));
     }
     Ok(())
+}
+
+/// Whether the cooperative-abort slot holds a flag that was set.
+fn abort_aborted(abort: &AbortSlot) -> bool {
+    abort
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .map(|f| f.load(Ordering::Relaxed))
+        .unwrap_or(false)
+}
+
+/// The generation-parameters text embedded in saved images (PNG tEXt / JPEG EXIF).
+fn generation_metadata(
+    prompt: &str,
+    negative_prompt: &str,
+    args: &args::Args,
+    backend: &str,
+    total: std::time::Duration,
+) -> String {
+    format!(
+        "Prompt: {prompt}\nNegative prompt: {negative_prompt}\n\
+Steps: {steps}, Sampler: {schedule}, CFG scale: {cfg}, Seed: {seed}, \
+Size: {w}x{h}, Batch: {batch}, Backend: {backend}, Model: {model}, Total time: {total:.2?}",
+        steps = args.steps,
+        schedule = args.schedule,
+        cfg = args.cfg_scale,
+        seed = args.seed,
+        w = args.w,
+        h = args.h,
+        batch = args.batch,
+        backend = backend,
+        model = args.model.display(),
+    )
 }
 
 /// Local wall-clock time as `YYYY-MM-DDThh:mm:ss` (RFC 3339, the automatic output

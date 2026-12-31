@@ -15,13 +15,27 @@ pub struct Generator {
     vae: VaeDecoder,
     /// `--save-latents`: keep the final sampled latents here (raw f32 LE).
     latents_path: Option<std::path::PathBuf>,
+    /// Cooperative cancellation (WebUI "Stop"): checked between denoise steps, batch
+    /// images and UNet forward calls. Set from any thread.
+    abort: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Generator {
     pub fn new(file: &crate::model_io::ModelFile, ctx: &RunContext) -> Result<Self> {
         let unet = Unet::load(file, ctx)?;
         let vae = VaeDecoder::load(file)?;
-        Ok(Generator { unet, vae, latents_path: ctx.opt.save_latents.clone() })
+        Ok(Generator {
+            unet,
+            vae,
+            latents_path: ctx.opt.save_latents.clone(),
+            abort: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        })
+    }
+
+    /// Signal an abort: the denoise loop and batch loop stop as soon as possible and
+    /// `generate_batch` returns an error ("generation aborted").
+    pub fn abort_handle(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        self.abort.clone()
     }
 
     /// Apply LoRA-merged weights (from `lora::merge_loras`) to the UNet, in place.
@@ -44,6 +58,10 @@ impl Generator {
         let batch = ctx.opt.batch.max(1) as usize;
         let mut out = Vec::with_capacity(batch);
         for i in 0..batch {
+            // Stop button: abort the whole remaining batch at an image boundary.
+            if self.abort.load(std::sync::atomic::Ordering::Relaxed) {
+                anyhow::bail!("generation aborted by user");
+            }
             // vary the seed per image in a batch: seed 0 stays fully random, otherwise seed+i
             if batch > 1 {
                 let base = ctx.opt.seed;
@@ -118,6 +136,10 @@ impl Generator {
         // `sample_euler_ancestral`: x0 = x - sigma*eps; x_next = r*x + (1-r)*x0, r = sigma_to/sigma.
         let steps = sched.sigmas.len().saturating_sub(1);
         for i in 0..steps {
+            // Stop button: abort mid-image; the partially decoded output is never written.
+            if self.abort.load(std::sync::atomic::Ordering::Relaxed) {
+                anyhow::bail!("generation aborted by user");
+            }
             let sigma = sched.sigmas[i];
             let sigma_to = sched.sigmas[i + 1];
             // the UNet's time embedding is fed the integer timestep (0..=999), as in the

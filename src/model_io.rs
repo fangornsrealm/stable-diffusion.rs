@@ -274,13 +274,138 @@ pub fn next_output_number(dir: &Path) -> u64 {
 
 /// Save an RGB image (png by extension).
 pub fn save_image(img: &crate::tensor::RgbImage, path: &Path) -> Result<()> {
+    save_image_meta(img, path, None)
+}
+
+/// Save an RGB image with generation metadata (prompt, negative prompt, parameters)
+/// embedded: PNG tEXt chunks (`parameters`) or, for JPEG, an EXIF `UserComment`
+/// (ASCII). `meta == None` behaves like [`save_image`].
+pub fn save_image_meta(img: &crate::tensor::RgbImage, path: &Path, meta: Option<&str>) -> Result<()> {
     use image::{ImageBuffer, Rgb};
     let buf: ImageBuffer<Rgb<u8>, Vec<u8>> =
         ImageBuffer::from_raw(img.w, img.h, img.data.clone()).ok_or_else(|| anyhow::anyhow!("image shape"))?;
-    match path.extension().and_then(|e| e.to_str()) {
-        Some("jpg") | Some("jpeg") => buf.save(path)?,
-        _ => buf.save(path)?, // png default; image crate picks by extension
-    }
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("png");
+    let is_jpeg = matches!(ext, "jpg" | "jpeg");
+    // RGB8 row-major bytes -> the image crate's native RGB8 representation
+    let rgb8 = image::ColorType::Rgb8.into();
+    let bytes = if is_jpeg {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, 95);
+        enc.encode(img.data.as_slice(), img.w, img.h, rgb8)?;
+        let mut out = cursor.into_inner();
+        if let Some(text) = meta {
+            write_exif_user_comment(&mut out, text)?;
+        }
+        out
+    } else {
+        let mut cursor = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(buf).write_to(&mut cursor, image::ImageFormat::Png)?;
+        let mut out = cursor.into_inner();
+        if let Some(text) = meta {
+            append_png_text_chunk(&mut out, "parameters", text);
+        }
+        out
+    };
+    std::fs::write(path, &bytes)?;
     ensure!(path.exists(), "image not written");
+    Ok(())
+}
+
+/// Append an ancillary tEXt chunk (keyword\0text, CRC-checked) to an encoded PNG file.
+fn append_png_text_chunk(png: &mut Vec<u8>, keyword: &str, text: &str) {
+    // PNG signature + IHDR are assumed intact; chunks are length(4) type(4) data crc(32).
+    if png.len() < 8 {
+        return;
+    }
+    let mut data = Vec::with_capacity(keyword.len() + 1 + text.len());
+    data.extend_from_slice(keyword.as_bytes());
+    data.push(0);
+    data.extend_from_slice(text.as_bytes());
+    // insert after IHDR (offset 8 + 4 + 4 + 13 + 4 = 33)
+    let pos = 33usize.min(png.len());
+    png.splice(pos..pos, png_text_chunk(b"tEXt", &data));
+}
+
+/// A complete PNG chunk: len, type, data, CRC32.
+fn png_text_chunk(chunk_type: &[u8; 4], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12 + data.len());
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    let mut crc = crc32(chunk_type);
+    crc = crc32_update(crc, data);
+    out.extend_from_slice(&crc.to_be_bytes());
+    out
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    crc32_update(0xFFFF_FFFF, data) ^ 0xFFFF_FFFF
+}
+
+fn crc32_update(crc: u32, data: &[u8]) -> u32 {
+    let mut c = crc;
+    for &b in data {
+        c = CRC_TABLE[((c ^ b as u32) & 0xFF) as usize] ^ (c >> 8);
+    }
+    c
+}
+
+static CRC_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            k += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+};
+
+/// Rewrite a JPEG's trailing APP0/JFIF segment metadata by appending an EXIF segment
+/// with a single ASCII `UserComment` tag. The image crate writes JPEGs without EXIF,
+/// so we tack on a minimal EXIF block after the scan data (before any EOI):
+/// `FFE1 <len> "Exif\0\0" TIFF(little) IFD0{ UserComment }`.
+fn write_exif_user_comment(bytes: &mut Vec<u8>, text: &str) -> anyhow::Result<()> {
+    // The comment: printable ASCII, prefixed with "ASCII\0" per the EXIF spec.
+    let mut comment: Vec<u8> = b"ASCII\0".to_vec();
+    for b in text.as_bytes() {
+        comment.push(if b.is_ascii_graphic() || *b == b' ' { *b } else { b'?' });
+    }
+    // IFD0: one entry (tag 0x010E ImageDescription used as a readable carrier is
+    // overkill; use tag 0x9286 UserComment, type 7 UNDEFINED, count = len).
+    let comment_off = 8usize; // offset of the comment value from the TIFF header start
+    let mut tiff: Vec<u8> = Vec::with_capacity(8 + comment.len());
+    tiff.extend_from_slice(b"II"); // little-endian TIFF
+    tiff.extend_from_slice(&42u16.to_le_bytes());
+    tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset from TIFF start
+    tiff.extend_from_slice(&1u16.to_le_bytes()); // 1 directory entry
+    tiff.extend_from_slice(&0x9286u16.to_le_bytes()); // UserComment tag
+    tiff.extend_from_slice(&7u16.to_le_bytes()); // type UNDEFINED
+    tiff.extend_from_slice(&(comment.len() as u32).to_le_bytes());
+    tiff.extend_from_slice(&(comment_off as u32).to_le_bytes());
+    tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD = none
+    tiff.extend_from_slice(&comment);
+
+    let mut exif: Vec<u8> = Vec::with_capacity(tiff.len() + 2);
+    exif.extend_from_slice(b"Exif\0\0");
+    exif.extend_from_slice(&tiff);
+
+    let mut seg: Vec<u8> = Vec::with_capacity(exif.len() + 4);
+    seg.extend_from_slice(&0xFFE1u16.to_be_bytes()); // APP1 marker
+    seg.extend_from_slice(&((exif.len() as u16 + 2).to_be_bytes())); // length incl. marker
+    seg.extend_from_slice(&exif);
+
+    // insert before the final EOI (FFD9)
+    if bytes.len() >= 2 && bytes[bytes.len() - 1] == 0xD9 && bytes[bytes.len() - 2] == 0xFF {
+        let pos = bytes.len() - 2;
+        bytes.splice(pos..pos, seg);
+    } else {
+        bytes.extend_from_slice(&seg);
+    }
     Ok(())
 }

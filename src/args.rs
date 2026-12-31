@@ -97,6 +97,12 @@ impl Args {
     pub fn out_path(&self) -> &std::path::Path {
         &self.output
     }
+    /// The output image extension for auto-named files (from the config's
+    /// `defaults.output_ext`; empty falls back to "jpg").
+    pub fn output_ext(&self, configured: String) -> String {
+        let e = configured.trim().trim_start_matches('.').to_string();
+        if e.is_empty() { "jpg".to_string() } else { e }
+    }
     pub fn tokenizer_path(&self) -> Option<&std::path::Path> {
         None // BPE vocab lives inside the GGUF; no external file needed
     }
