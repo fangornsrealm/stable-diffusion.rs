@@ -116,7 +116,7 @@ pub struct CpuEngine;
 
 impl CpuEngine {
     fn cpu_gemm_impl(&self, x: &Act, w: &Weight, bias: Option<&Act>, out: &mut Act) {
-        let (m, k, n) = (x.dims[x.dims.len() - 2], x.dims[x.dims.len() - 1], w.rows);
+        let (_m, k, n) = (x.dims[x.dims.len() - 2], x.dims[x.dims.len() - 1], w.rows);
         // Guard every slice against a short tensor (quantized weights can carry fewer values than the
         // logical dims imply — see model_io::load_weight). Out-of-range reads yield zeros instead of
         // panicking or (worse) churning through hours of O(n^3) work on mis-shaped inputs.
@@ -211,7 +211,7 @@ impl Engine for CpuEngine {
     /// q: (b, nq, nhq, hd), k: (b, nk, nhk, hd), v: (b, nk, nhk, hd), out: (b, nq, nhq, hd).
     /// GQA supported via nhk < nhq.
     fn attention(&self, q: &Act, k: &Act, v: &Act, out: &mut Act) {
-        let (b, nq, nhq, hd) = (q.dims[0], q.dims[1], q.dims[2], q.dims[3]);
+        let (_b, nq, nhq, hd) = (q.dims[0], q.dims[1], q.dims[2], q.dims[3]);
         let (nk, nhk) = (k.dims[1], k.dims[2]);
         let scale = 1.0 / (hd as f32).sqrt();
         // One pass per (batch, query position): every head's scores for that position, softmax per
@@ -265,7 +265,7 @@ impl Engine for CpuEngine {
         // ((t, h, d) = oi / (nhq*hd), ... — the head count and the query count were swapped for
         // every shape but nq == nhq), which the 16-head CLIP text encoder scrambled; the probe in
         // examples/vk_attn_probe.rs pins the semantics against an independent reference.
-        let (b, nq, nhq, hd) = (q.dims[0], q.dims[1], q.dims[2], q.dims[3]);
+        let (_b, nq, nhq, hd) = (q.dims[0], q.dims[1], q.dims[2], q.dims[3]);
         let (nk, nhk) = (k.dims[1], k.dims[2]);
         let scale = 1.0 / (hd as f32).sqrt();
         out.data
@@ -402,7 +402,7 @@ impl Engine for L0Engine {
         if self.is_wedged() {
             return CpuEngine.gelu(x, out);
         }
-        let t0 = std::time::Instant::now();
+        let _t0 = std::time::Instant::now();
         let res = self.run1("gelu", &[&x.data], &[], out.data.len(), ceil_div(out.data.len(), 256));
         if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.gelu(x, out); }
     }
@@ -411,7 +411,7 @@ impl Engine for L0Engine {
         if self.is_wedged() {
             return CpuEngine.silu(x, out);
         }
-        let t0 = std::time::Instant::now();
+        let _t0 = std::time::Instant::now();
         let res = self.run1("silu_k", &[&x.data], &[], out.data.len(), ceil_div(out.data.len(), 256));
         if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.silu(x, out); }
     }
@@ -420,7 +420,7 @@ impl Engine for L0Engine {
         if self.is_wedged() {
             return CpuEngine.silu_mul(a, b, out);
         }
-        let t0 = std::time::Instant::now();
+        let _t0 = std::time::Instant::now();
         let res = self.run1("silu_mul_k", &[&a.data, &b.data], &[out.data.len() as u64],
                             out.data.len(), ceil_div(out.data.len(), 256));
         if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.silu_mul(a, b, out); }
@@ -432,7 +432,7 @@ impl Engine for L0Engine {
         }
         let cols = *x.dims.last().unwrap();
         let rows = x.len() / cols;
-        let t0 = std::time::Instant::now();
+        let _t0 = std::time::Instant::now();
         let res = self.run1("norm_rows", &[&x.data], &[rows as u64, cols as u64, eps.to_bits() as u64],
                             out.data.len(), rows);
         if res.len() == out.data.len() { out.data.copy_from_slice(&res); } else { self.set_wedged(); CpuEngine.norm_rows(x, eps, out); }
@@ -745,7 +745,7 @@ impl Engine for CudaEngine {
         if self.is_wedged() {
             return CpuEngine.lincomb(a, x, b, z, out);
         }
-        let t0 = std::time::Instant::now();
+        let _t0 = std::time::Instant::now();
         let res = self.run1(trace!("lincomb"), "lincomb", &[&x.data, &z.data],
                             &[out.data.len() as u64, a.to_bits() as u64, b.to_bits() as u64],
                             out.data.len(), ceil_div(out.data.len(), 256) as u32);

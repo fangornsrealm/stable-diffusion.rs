@@ -349,7 +349,7 @@ impl Hip {
         if std::env::var_os("SDRSC_HIP_SYNC").is_some() {
             // Force a full device sync so a fault names THIS kernel instead of a later async one.
             let lib = self.0._lib;
-            let mut full = b"hipDeviceSynchronize\0".to_vec();
+            let full = b"hipDeviceSynchronize\0".to_vec();
             let sync: unsafe extern "C" fn() -> c_int =
                 unsafe { *lib.get::<unsafe extern "C" fn() -> c_int>(full.as_slice())
                     .map_err(|e| anyhow::anyhow!("no hipDeviceSynchronize: {e}"))? };

@@ -328,7 +328,7 @@ impl KohyaIndex {
             let underscore = base.replace('.', "_");
             map.entry(underscore).or_default().push(base.to_string());
             // index with each known network prefix stripped
-            for (net, prefix) in NET_PREFIXES {
+            for (_net, prefix) in NET_PREFIXES {
                 if let Some(rest) = base.strip_prefix(prefix) {
                     let form = rest.replace('.', "_");
                     map.entry(form).or_default().push(base.to_string());
@@ -552,7 +552,7 @@ pub fn map_lora_key(file: &ModelFile, key: &str) -> Option<Vec<String>> {
 /// layer the base model does not have). Returns the number of tensors merged.
 pub fn merge_lora_into_weights(
     lora: &LoraFile,
-    base: &ModelFile,
+    _base: &ModelFile,
     idx: &KohyaIndex,
     weights: &mut HashMap<String, Weight>,
     global_scale: f32,
@@ -664,7 +664,7 @@ pub fn merge_loras(
                 }
             }
         }
-        let n = merge_lora_into_weights(&lora, base, &idx, &mut weights, spec.weight)?;
+        let _n = merge_lora_into_weights(&lora, base, &idx, &mut weights, spec.weight)?;
         eprintln!(
             "sdrsc: merged lora {} ({} pairs, {} weights touched, scale {})",
             path.display(),

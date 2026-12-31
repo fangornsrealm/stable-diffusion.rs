@@ -8,7 +8,7 @@
 
 pub mod ffi;
 
-use anyhow::{Context, Result, ensure, anyhow};
+use anyhow::{Context, Result, ensure};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
@@ -132,15 +132,15 @@ impl L0 {
             eprintln!("sdrsc: L0 device {name}, {mem_mib} MiB");
 
             let mut context = std::ptr::null_mut();
-            ffi::check("zeContextCreate", (ze.zeContextCreate)(driver, (&ffi::ContextDesc::default() as *const _ as *const c_void), &mut context))?;
+            ffi::check("zeContextCreate", (ze.zeContextCreate)(driver, &ffi::ContextDesc::default() as *const _ as *const c_void, &mut context))?;
             let mut queue = std::ptr::null_mut();
             let qdesc = ffi::CommandQueueDesc::default();
-            ffi::check("zeCommandQueueCreate", (ze.zeCommandQueueCreate)(context, dev, (&qdesc as *const _ as *const c_void), &mut queue))?;
+            ffi::check("zeCommandQueueCreate", (ze.zeCommandQueueCreate)(context, dev, &qdesc as *const _ as *const c_void, &mut queue))?;
             let mut list = std::ptr::null_mut();
-            ffi::check("zeCommandListCreateImmediate", (ze.zeCommandListCreateImmediate)(context, dev, (&qdesc as *const _ as *const c_void), &mut list))?;
+            ffi::check("zeCommandListCreateImmediate", (ze.zeCommandListCreateImmediate)(context, dev, &qdesc as *const _ as *const c_void, &mut list))?;
             // Verbatim as the rustingstrata backend: a fence is created after the queue, always.
             let mut fence = std::ptr::null_mut();
-            ffi::check("zeFenceCreate", (ze.zeFenceCreate)(queue, (&ffi::FenceDesc::default() as *const _ as *const c_void), &mut fence))?;
+            ffi::check("zeFenceCreate", (ze.zeFenceCreate)(queue, &ffi::FenceDesc::default() as *const _ as *const c_void, &mut fence))?;
 
             let inner = Arc::new(Inner { ze, device: dev, wedged: std::sync::atomic::AtomicBool::new(false), context, queue, list, fence, name, total_mem, kernels: Mutex::new(HashMap::new()) });
             Ok(L0(inner))
@@ -189,7 +189,7 @@ impl L0 {
                 ffi::check("zeMemAllocDevice", (self.0.ze.zeMemAllocDevice)(
                     self.0.context, dp, bytes, 256, self.0.device, &mut p))?;
             } else {
-                let mut h = ffi::HostMemAllocDesc::default();
+                let h = ffi::HostMemAllocDesc::default();
                 let hp = &h as *const _ as *const c_void;
                 ffi::check("zeMemAllocShared", (self.0.ze.zeMemAllocShared)(
                     self.0.context, dp, hp, bytes, 256, self.0.device, &mut p))?;
@@ -208,7 +208,7 @@ impl L0 {
 
     /// A device buffer with initial contents copied from the host (host -> device, ordered).
     pub fn upload(&self, data: &[f32]) -> Result<Buf> {
-        let mut b = self.alloc_zeroed(data.len())?;
+        let b = self.alloc_zeroed(data.len())?;
         unsafe {
             ffi::check("zeCommandListAppendMemoryCopy", (self.0.ze.zeCommandListAppendMemoryCopy)(
                 self.0.list, b.ptr, data.as_ptr() as *const c_void, data.len() * 4, std::ptr::null_mut(), 0, std::ptr::null()))?;
@@ -247,14 +247,14 @@ impl L0 {
             md.input = SD_BIN.as_ptr() as *const c_void;
             let mut module = std::ptr::null_mut();
             let mut log: *mut c_void = std::ptr::null_mut();
-            let r = (ze.zeModuleCreate)(self.0.context, self.0.device, (&md as *const _ as *const c_void), &mut module, &mut log);
+            let r = (ze.zeModuleCreate)(self.0.context, self.0.device, &md as *const _ as *const c_void, &mut module, &mut log);
             ffi::check("zeModuleCreate", r)?;
             ffi::check_module("zeModuleCreate", module, r)?;
             let cname = std::ffi::CString::new(name)?;
             let mut kd = ffi::KernelDesc::default();
             kd.name = cname.as_ptr();
             let mut kernel = std::ptr::null_mut();
-            ffi::check("zeKernelCreate", (ze.zeKernelCreate)(module, (&kd as *const _ as *const c_void), &mut kernel))?;
+            ffi::check("zeKernelCreate", (ze.zeKernelCreate)(module, &kd as *const _ as *const c_void, &mut kernel))?;
             // 256-thread workgroups, matching the kernels' expectations. The reference checks the
             // result; do the same.
             if let Some(f) = ze.zeKernelSetGroupSize {

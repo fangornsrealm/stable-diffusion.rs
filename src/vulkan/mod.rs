@@ -492,7 +492,7 @@ impl Vk {
         let off = self.0.stage_base.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
         let sz = self.0.stage_sz.load(std::sync::atomic::Ordering::Relaxed);
         ensure!(off + bytes <= sz, "staging pool exhausted (off={off} bytes={bytes} sz={sz})");
-        let (b, _, ptr, _) = *g.as_ref().context("no staging pool")?;
+        let (_b, _, ptr, _) = *g.as_ref().context("no staging pool")?;
         unsafe {
             std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.add(off as usize) as *mut f32, data.len());
         }

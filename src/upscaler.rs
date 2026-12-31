@@ -505,7 +505,7 @@ enum ConvKey {
 /// (`model.{N}.weight`, `model.{N}.sub.{i}.RDB{j}.conv{k}.0.weight`) and the
 /// torch/ESRGAN scheme (`conv_first.weight`, `body.{N}.rdb{M}.conv{K}.weight`,
 /// `conv_body.weight`, `conv_up1/2.weight`, `conv_hr.weight`, `conv_last.weight`).
-fn classify(base: &str, out_c: usize) -> Option<ConvKey> {
+fn classify(base: &str, _out_c: usize) -> Option<ConvKey> {
     // RRDB dense blocks: anything containing ".RDB" or ".rdb" — extract (group, rdb, conv).
     let rdb_pos = base.find(".RDB").or_else(|| base.find(".rdb"));
     if let Some(pos) = rdb_pos {

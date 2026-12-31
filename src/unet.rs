@@ -12,7 +12,6 @@
 //! Conv weights are HF-style (kh, kw, in_c, out_c); the loader collapses trailing dims, so a conv weight
 //! arrives as (kh*kw*in_c, out_c) row-major — we transpose to (out_c, in_c*k*k) for the GEMM.
 
-use crate::model_io::ModelFile;
 use crate::model_io::{RunContext, load_weight, to_f32};
 use crate::ops::{Act, Engine, Weight};
 use anyhow::{Result, bail, ensure};
@@ -428,7 +427,7 @@ impl CrossAttention {
 
     /// q from x (B, n, C); k/v from ctx (B, m, ctx_dim). Returns (B, n, C).
     pub fn forward(&self, eng: &dyn Engine, x: &Act, ctx: &Act, out: &mut Act) {
-        let (b, n, c) = (x.dims[0], x.dims[1], x.dims[2]);
+        let (b, n, _c) = (x.dims[0], x.dims[1], x.dims[2]);
         let m = ctx.dims[1];
         if std::env::var_os("SDRSC_DEBUG").is_some() {
             eprintln!("sdrsc: cross-attn x {:?} ctx {:?} out.len {} q.w {}x{} k.w {}x{} v.w {}x{} o.w {}x{}", x.dims, ctx.dims, out.data.len(), self.to_q.w.rows, self.to_q.w.cols, self.to_k.w.rows, self.to_k.w.cols, self.to_v.w.rows, self.to_v.w.cols, self.to_out.w.rows, self.to_out.w.cols);
@@ -444,12 +443,12 @@ impl CrossAttention {
         self.to_v.forward(eng, ctx, &mut v);
         // attention: token-major (B, n, nh, dh) — the linear layers output (n, nh*dh) so the
         // flat data is (token, head, dim); engine attention is GQA-capable (heads=nh here).
-        let mut q4 = Act::from(&[b, n, nh, dh], q.data.clone());
-        let mut k4 = Act::from(&[b, m, nh, dh], k.data.clone());
-        let mut v4 = Act::from(&[b, m, nh, dh], v.data.clone());
+        let q4 = Act::from(&[b, n, nh, dh], q.data.clone());
+        let k4 = Act::from(&[b, m, nh, dh], k.data.clone());
+        let v4 = Act::from(&[b, m, nh, dh], v.data.clone());
         let mut o4 = Act::zeros(&[b, n, nh, dh]);
         eng.attention(&q4, &k4, &v4, &mut o4);
-        let mut o = Act::from(&[b * n, inner], o4.data.clone());
+        let o = Act::from(&[b * n, inner], o4.data.clone());
         self.to_out.forward(eng, &o, out);
     }
 }
@@ -512,26 +511,26 @@ impl SpatialTransformer {
             layer_norm(&mut normed, &tb.norm1.0, &tb.norm1.1, 1e-5);
             let mut a = Act::zeros(&[b * n, c]);
             tb.attn1.forward(eng, &normed, &normed, &mut a);
-            let mut a3 = Act::from(&[b, n, c], a.data.clone());
+            let a3 = Act::from(&[b, n, c], a.data.clone());
             add_inplace(&mut seq, &a3);
             // cross-attn
             let mut normed = seq.clone();
             layer_norm(&mut normed, &tb.norm2.0, &tb.norm2.1, 1e-5);
             let mut a = Act::zeros(&[b * n, c]);
             tb.attn2.forward(eng, &normed, ctx, &mut a);
-            let mut a3 = Act::from(&[b, n, c], a.data.clone());
+            let a3 = Act::from(&[b, n, c], a.data.clone());
             add_inplace(&mut seq, &a3);
             // ff
             let mut normed = seq.clone();
             layer_norm(&mut normed, &tb.norm3.0, &tb.norm3.1, 1e-5);
             let mut f = Act::zeros(&[b * n, c]);
             tb.ff.forward(eng, &normed, &mut f);
-            let mut f3 = Act::from(&[b, n, c], f.data.clone());
+            let f3 = Act::from(&[b, n, c], f.data.clone());
             add_inplace(&mut seq, &f3);
         }
         // proj_out 1x1 + residual against the ORIGINAL input x (reference: `x = proj_out(x); ...; x_in + x`)
         let mut flat = Act::zeros(&[b * n, c]);
-        let mut flat_in = Act::from(&[b, c, h, w], seq.data.clone());
+        let flat_in = Act::from(&[b, c, h, w], seq.data.clone());
         self.proj_out.forward(eng, &flat_in, &mut flat);
         out.data
             .par_iter_mut()
@@ -836,7 +835,7 @@ impl Unet {
         // output blocks: flat output_blocks.{i}.{j} where j indexes the block WITHIN level i
         // (resnet .0, attention .1, upsample .2). Levels are discovered from the tensor names in a
         // single pass (the naive per-level rescan was O(n^2) over all tensor names).
-        let mut output_levels: Vec<usize> = Vec::new();
+        let _output_levels: Vec<usize> = Vec::new();
         let mut level_js: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
         for name in file.tensor_names() {
             if let Some(rest) = name.strip_prefix("model.diffusion_model.output_blocks.") {
@@ -1066,11 +1065,11 @@ impl Unet {
                     OutputBlock::Down(_) => "DOWN",
                 };
                 if std::env::var_os("SDRSC_DEBUG").is_some() {
-                    let (hh, ww) = (h.dims[2], h.dims[3]);
+                    let (hh, _ww) = (h.dims[2], h.dims[3]);
                     let cc = h.dims[1];
                     eprintln!("sdrsc: UP[{}.{}] {}  in=[{},{}]", li, bi, kind, cc, hh);
                 }
-                let h_in = h.dims.clone();
+                let _h_in = h.dims.clone();
                 match blk {
                     OutputBlock::Resnet(r) => {
                         n_resnet_up += 1;

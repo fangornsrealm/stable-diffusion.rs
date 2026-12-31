@@ -19,7 +19,6 @@ use crate::tensor::Embeddings;
 use crate::tokenizer::ClipTokenizer;
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
-use std::path::Path;
 
 const N_CTX: usize = 77;
 

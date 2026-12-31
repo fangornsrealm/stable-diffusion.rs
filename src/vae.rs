@@ -3,7 +3,6 @@
 //!
 //! The decoder consumes 4-channel latents (B, 4, H/8, W/8) and produces (B, 3, H, W) in [0, 1].
 
-use crate::model_io::ModelFile;
 use crate::model_io::to_f32;
 use crate::ops::{Act, Engine};
 use crate::unet::Conv2d;
@@ -163,9 +162,9 @@ impl Attn1 {
                 });
             dst
         };
-        let mut q4 = Act::from(&[b, n, 1, c], trans(&q));
-        let mut k4 = Act::from(&[b, n, 1, c], trans(&k));
-        let mut v4 = Act::from(&[b, n, 1, c], trans(&v));
+        let q4 = Act::from(&[b, n, 1, c], trans(&q));
+        let k4 = Act::from(&[b, n, 1, c], trans(&k));
+        let v4 = Act::from(&[b, n, 1, c], trans(&v));
         let mut o4 = Act::zeros(&[b, n, 1, c]);
         eng.attention(&q4, &k4, &v4, &mut o4);
         // o4 = [seq][feature] = [h*w][c]; transpose back to [c][h*w] NCHW.

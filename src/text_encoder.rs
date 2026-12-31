@@ -2,14 +2,12 @@
 //! token+position embedding, 12 (or 24) transformer layers of (LN -> self-attn -> residual,
 //! LN -> MLP -> residual), final layer norm. The engine is whatever `RunContext` holds.
 
-use crate::model_io::ModelFile;
 use crate::model_io::{RunContext, load_weight, to_f32};
 use crate::ops::{Act, Weight};
 use crate::tensor::Embeddings;
 use crate::tokenizer::ClipTokenizer;
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
-use std::path::Path;
 
 const N_CTX: usize = 77;
 

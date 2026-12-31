@@ -1,13 +1,10 @@
 //! The generation driver: load model parts, run the denoise loop, decode the VAE.
 
 use rayon::prelude::*;
-use crate::args::Args;
-use crate::model_io::ModelFile;
 use crate::model_io::RunContext;
 use crate::ops::Act;
 use crate::scheduler;
 use crate::tensor::{Embeddings, RgbImage};
-use crate::text_encoder::TextEncoder;
 use crate::unet::Unet;
 use crate::vae::VaeDecoder;
 use anyhow::{Result, ensure};
@@ -74,7 +71,7 @@ impl Generator {
         } else {
             rand::rngs::StdRng::seed_from_u64(opt.seed)
         };
-        use rand::{Rng, SeedableRng};
+        use rand::SeedableRng;
         let lz = (w / 8) * (h / 8);
         let mut latents = vec![0.0f32; 4 * lz];
         // standard normals via Box-Muller (rand 0.8's gen::<f32> is uniform [0,1)); scale to sigma_max.
@@ -138,7 +135,7 @@ impl Generator {
             // sigma_data = 1.0 for SD1/SD2. The output scaling (x0 = x*c_skip + raw*c_out = x - sigma*raw)
             // is applied below using the ORIGINAL x.
             let c_in = 1.0f32 / ((sigma * sigma + 1.0f32).sqrt());
-            let mut x_in = Act::from(&x.dims, x.data.par_iter().map(|v| v * c_in).collect());
+            let x_in = Act::from(&x.dims, x.data.par_iter().map(|v| v * c_in).collect());
             let t_fwd = std::time::Instant::now();
             self.unet.forward_y(eng, &x_in, t_emb_val, &ctx_act, ctx.sdxl_y(), &mut eps);
             if i == 0 {
